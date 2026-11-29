@@ -1,0 +1,16 @@
+{
+  "name": "EV Charge Stops",
+  "short_name": "Charge Stops",
+  "start_url": "/",
+  "background_color": "#0B1424",
+  "theme_color": "#0B1424",
+  "display": "standalone",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
