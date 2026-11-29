@@ -1,628 +1,864 @@
-import React from 'react';
+import React, { useState, useMemo } from 'react';
 import {
   CheckCircle2,
-  Layers,
-  Mountain,
-  Eye,
-  EyeOff,
-  Battery,
-  Clock,
-  Compass,
-  AlertCircle,
-  Navigation,
-  ShieldCheck,
-  Target,
-  ChevronUp,
+  AlertTriangle,
   ChevronDown,
-  SlidersHorizontal,
-  Zap
+  ChevronUp,
+  ExternalLink,
+  ShieldAlert
 } from 'lucide-react';
-import { ChargingStation, DistanceUnit } from '../types';
-import { RouteChargeSummary, TripType, StopsPreference } from '../utils/routeCalculator';
-import { formatDistance } from '../utils/unitConverter';
+import { ChargingStation, DistanceUnit, LatLng, VehicleSpecs, WeatherAdjustmentConfig } from '../types';
+import { RouteChargeSummary, TripType, getDistanceMiles } from '../utils/routeCalculator';
+import { formatDistance, KM_PER_MILE } from '../utils/unitConverter';
+import { formatShortPlaceName } from '../utils/placeName';
+import { detectCanadaUsBorderCrossings, detectNorthAmericaCountry } from '../utils/borderUtils';
+import { getWeatherAdjustmentDetails } from '../data/toyotaModels';
+import RouteMap from './RouteMap';
+import { ElevationProfile } from './ElevationProfile';
 
 interface ItineraryResultsProps {
   origin: string;
   destination: string;
+  originCoords: LatLng | null;
+  destCoords: LatLng | null;
   tripType: TripType;
-  stopsPreference: StopsPreference;
   routeSummary: RouteChargeSummary;
   loading: boolean;
   startingSoc: number;
-  startingRangeMiles: number;
-  oneWayDistanceMiles: number;
   distanceUnit: DistanceUnit;
   targetDestinationSoc: number;
-  setTargetDestinationSoc: (soc: number) => void;
-  showTopographics: boolean;
-  onToggleTopographics: () => void;
   filteredStations: ChargingStation[];
+  allStations: ChargingStation[];
   selectedStationId: string | null;
   onSelectStation: (id: string | null) => void;
-  showOptionalStations: boolean;
-  setShowOptionalStations: (show: boolean | ((prev: boolean) => boolean)) => void;
+  showOptionalStations?: boolean;
   onResetFilters: () => void;
-  allStations?: ChargingStation[];
-  onStopsPreferenceChange?: (pref: StopsPreference) => void;
+  specs: VehicleSpecs;
+  weatherAdjustment: WeatherAdjustmentConfig;
+  explanation: string;
+  theme: 'light' | 'dark';
+}
+
+function formatDuration(totalMinutes: number): string {
+  if (totalMinutes <= 0) return '0 min';
+  const hours = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  if (hours === 0) return `${mins} min`;
+  if (mins === 0) return `${hours}h`;
+  return `${hours}h ${mins}m`;
+}
+
+function rawHaversineKm(a: LatLng, b: LatLng): number {
+  if (a.lat === b.lat && a.lng === b.lng) return 0;
+  const R = 6371;
+  const dLat = ((b.lat - a.lat) * Math.PI) / 180;
+  const dLng = ((b.lng - a.lng) * Math.PI) / 180;
+  const sinDLat = Math.sin(dLat / 2);
+  const sinDLng = Math.sin(dLng / 2);
+  const h =
+    sinDLat * sinDLat +
+    Math.cos((a.lat * Math.PI) / 180) *
+      Math.cos((b.lat * Math.PI) / 180) *
+      sinDLng *
+      sinDLng;
+  return 2 * R * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+}
+
+function pointToSegmentKm(p: LatLng, a: LatLng, b: LatLng): { perpKm: number; detourKm: number } {
+  const latMid = (((a.lat + b.lat) / 2) * Math.PI) / 180;
+  const kx = Math.cos(latMid);
+  const dx = (b.lng - a.lng) * kx;
+  const dy = b.lat - a.lat;
+  const lenSq = dx * dx + dy * dy;
+
+  if (lenSq === 0) {
+    const d = rawHaversineKm(p, a);
+    return { perpKm: d, detourKm: d * 1.25 };
+  }
+
+  const px = (p.lng - a.lng) * kx;
+  const py = p.lat - a.lat;
+  const t = Math.max(0, Math.min(1, (px * dx + py * dy) / lenSq));
+  const closest: LatLng = {
+    lat: a.lat + t * (b.lat - a.lat),
+    lng: a.lng + t * (b.lng - a.lng)
+  };
+
+  const perpKm = rawHaversineKm(p, closest);
+  const detourKm = Math.max(
+    0,
+    (rawHaversineKm(a, p) + rawHaversineKm(p, b) - rawHaversineKm(a, b)) * 1.25
+  );
+  return { perpKm, detourKm };
+}
+
+const NON_TERMINAL_ABBREVS = /(?:^|[\s(])(?:St|Mt|Dr|Mr|Mrs|Ms|Jr|Sr|Ave|Rd|Blvd|Hwy|Rte|approx|vs|e\.g|i\.e|U\.S)\.$/i;
+
+/**
+ * Splits text into sentences without breaking decimal numbers ("74.7 kWh") or abbreviations ("St. Catharines").
+ */
+export function splitSentences(text: string): string[] {
+  const cleaned = text.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return [];
+  const sentences: string[] = [];
+  let start = 0;
+
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (ch === '.' || ch === '!' || ch === '?') {
+      const prevChar = i > 0 ? cleaned[i - 1] : '';
+      const nextChar = i + 1 < cleaned.length ? cleaned[i + 1] : '';
+      if (ch === '.' && /\d/.test(prevChar) && /\d/.test(nextChar)) {
+        continue;
+      }
+      if (ch === '.' && NON_TERMINAL_ABBREVS.test(cleaned.slice(start, i + 1))) {
+        continue;
+      }
+      if (i + 1 === cleaned.length || /\s/.test(nextChar)) {
+        const part = cleaned.slice(start, i + 1).trim();
+        if (part) sentences.push(part);
+        start = i + 1;
+      }
+    }
+  }
+
+  const tail = cleaned.slice(start).trim();
+  if (tail) sentences.push(tail);
+  return sentences;
 }
 
 export default function ItineraryResults({
   origin,
   destination,
+  originCoords,
+  destCoords,
   tripType,
-  stopsPreference,
   routeSummary,
   loading,
   startingSoc,
-  startingRangeMiles,
   distanceUnit,
   targetDestinationSoc,
-  setTargetDestinationSoc,
-  showTopographics,
-  onToggleTopographics,
   filteredStations,
+  allStations,
   selectedStationId,
   onSelectStation,
-  showOptionalStations,
-  setShowOptionalStations,
+  showOptionalStations = false,
   onResetFilters,
-  allStations = [],
-  onStopsPreferenceChange
+  specs,
+  weatherAdjustment,
+  explanation,
+  theme
 }: ItineraryResultsProps) {
-  return (
-    <section id="results-table-section" className="flex flex-col overflow-hidden space-y-3">
-      {/* Table Container Header Info */}
-      {origin && destination && (
-        <div className="space-y-2.5 shrink-0 px-1">
-          <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
-            <div>
-              <span className="text-[10px] sm:text-xs font-mono font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">
-                Optimized Journey Progression {tripType === 'two-way' ? '(Round Trip)' : ''}
-              </span>
-              <span className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5 uppercase tracking-tight">
-                {origin} 
-                <span className={tripType === 'two-way' ? 'text-amber-500 dark:text-amber-400' : 'text-cyan-600 dark:text-cyan-400'}>
-                  {tripType === 'two-way' ? '⇄' : '➔'}
-                </span> 
-                {destination}
-                {tripType === 'two-way' && (
-                  <span className="text-xs text-slate-500 dark:text-slate-400 font-mono font-normal">
-                    (➔ {origin})
-                  </span>
-                )}
-              </span>
-            </div>
+  const [backupOpen, setBackupOpen] = useState(false);
+  const [elevationOpen, setElevationOpen] = useState(false);
+  const [tipsOpen, setTipsOpen] = useState(false);
+  const [showAllTips, setShowAllTips] = useState(false);
 
-            {/* Cohesive Status & Action Toolbar Container */}
-            <div className="flex items-center gap-2 shrink-0 flex-wrap sm:flex-nowrap">
-              {routeSummary.isDirectRoute ? (
-                <div className="h-7 px-2.5 rounded-xl text-xs font-mono font-bold flex items-center gap-1.5 border border-emerald-300 dark:border-emerald-500/30 bg-emerald-50 dark:bg-emerald-500/10 text-emerald-800 dark:text-emerald-300 shadow-sm">
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                  <span>DIRECT DRIVE: 0 STOPS</span>
-                </div>
-              ) : (
-                <div className="h-7 px-2.5 rounded-xl text-xs font-mono font-bold flex items-center gap-1.5 border border-slate-300 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 text-slate-700 dark:text-slate-300">
-                  <Layers className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400 shrink-0" />
-                  <span>STOPS: <strong className="text-cyan-700 dark:text-cyan-400">{routeSummary.stops.length}</strong></span>
-                </div>
-              )}
+  const plannedStopIds = useMemo(() => {
+    return new Set(routeSummary.stops.map(s => s.station.id));
+  }, [routeSummary.stops]);
 
-              {/* Quick toggle for Topographics in Results Bar */}
-              <button
-                type="button"
-                onClick={onToggleTopographics}
-                className={`h-7 px-2.5 rounded-xl text-xs font-mono font-bold flex items-center gap-1.5 border transition-all cursor-pointer shadow-sm ${
-                  showTopographics
-                    ? 'bg-cyan-50 dark:bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-300 dark:border-cyan-500/30 hover:bg-cyan-100 dark:hover:bg-cyan-500/25'
-                    : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:bg-slate-200 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white'
-                }`}
-                title={showTopographics ? "Topographics is shown (click to hide)" : "Topographics is hidden (click to show)"}
-              >
-                <Mountain className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400 shrink-0" />
-                <span>Topo: {showTopographics ? "Shown" : "Hidden"}</span>
-                {showTopographics ? (
-                  <Eye className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400 shrink-0" />
-                ) : (
-                  <EyeOff className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                )}
-              </button>
-            </div>
+  const backupEntries = useMemo(() => {
+    const candidates = filteredStations.filter(s => !plannedStopIds.has(s.id));
+    if (!originCoords || !destCoords) {
+      return candidates.map(station => ({
+        station,
+        distFromStartMiles: 0,
+        detourMiles: 0,
+        proj: 0
+      }));
+    }
+
+    const segments: Array<[LatLng, LatLng]> = [];
+    const outboundPts: LatLng[] = [
+      originCoords,
+      ...routeSummary.outboundStops.map(s => s.station.position),
+      destCoords
+    ];
+    for (let i = 0; i < outboundPts.length - 1; i++) {
+      segments.push([outboundPts[i], outboundPts[i + 1]]);
+    }
+    if (tripType === 'two-way') {
+      const returnPts: LatLng[] = [
+        destCoords,
+        ...routeSummary.returnStops.map(s => s.station.position),
+        originCoords
+      ];
+      for (let i = 0; i < returnPts.length - 1; i++) {
+        segments.push([returnPts[i], returnPts[i + 1]]);
+      }
+    }
+
+    const latMid = (((originCoords.lat + destCoords.lat) / 2) * Math.PI) / 180;
+    const kx = Math.cos(latMid);
+    const dx = (destCoords.lng - originCoords.lng) * kx;
+    const dy = destCoords.lat - originCoords.lat;
+    const lenSq = dx * dx + dy * dy;
+
+    const results: Array<{
+      station: ChargingStation;
+      distFromStartMiles: number;
+      detourMiles: number;
+      proj: number;
+    }> = [];
+
+    for (const station of candidates) {
+      let bestPerpKm = Infinity;
+      let bestDetourKm = Infinity;
+      for (const [segA, segB] of segments) {
+        const { perpKm, detourKm } = pointToSegmentKm(station.position, segA, segB);
+        if (perpKm < bestPerpKm) {
+          bestPerpKm = perpKm;
+          bestDetourKm = detourKm;
+        }
+      }
+
+      if (bestPerpKm <= 10) {
+        const distFromStartMiles = getDistanceMiles(originCoords, station.position);
+        const detourMiles = bestDetourKm / KM_PER_MILE;
+        const proj =
+          lenSq > 0
+            ? ((station.position.lng - originCoords.lng) * kx * dx +
+                (station.position.lat - originCoords.lat) * dy) /
+              lenSq
+            : distFromStartMiles;
+
+        results.push({
+          station,
+          distFromStartMiles,
+          detourMiles,
+          proj
+        });
+      }
+    }
+
+    results.sort((a, b) => a.proj - b.proj);
+    return results;
+  }, [
+    filteredStations,
+    plannedStopIds,
+    originCoords,
+    destCoords,
+    routeSummary.outboundStops,
+    routeSummary.returnStops,
+    tripType
+  ]);
+
+  const mapCorridorStations = useMemo(() => {
+    return [
+      ...routeSummary.stops.map(s => s.station),
+      ...backupEntries.map(b => b.station)
+    ];
+  }, [routeSummary.stops, backupEntries]);
+
+  const effectiveArrivalSoc =
+    tripType === 'two-way'
+      ? (routeSummary.returnArrivalSoc ?? routeSummary.destinationArrivalSoc)
+      : routeSummary.destinationArrivalSoc;
+
+  const sumStopChargeMinutes = useMemo(() => {
+    return routeSummary.stops.reduce((sum, s) => sum + s.estimatedChargeMinutes, 0);
+  }, [routeSummary.stops]);
+
+  const borderInfo = useMemo(() => {
+    return detectCanadaUsBorderCrossings(origin, destination, originCoords, destCoords, tripType);
+  }, [origin, destination, originCoords, destCoords, tripType]);
+
+  const estimatedDriveMinutes = Math.max(
+    5,
+    Math.round((routeSummary.totalDistanceMiles / 62) * 60)
+  );
+  const totalTripMinutes = estimatedDriveMinutes + sumStopChargeMinutes + borderInfo.totalBorderMinutes;
+
+  const shortOrigin = useMemo(() => formatShortPlaceName(origin), [origin]);
+  const shortDestination = useMemo(() => formatShortPlaceName(destination), [destination]);
+
+  const isColdWeatherActive = useMemo(() => {
+    return getWeatherAdjustmentDetails(weatherAdjustment, specs.weatherCondition).isActive;
+  }, [weatherAdjustment, specs.weatherCondition]);
+
+  const droppedNearEndStop = Boolean(
+    routeSummary.droppedNearHomeStopForGoal || routeSummary.droppedNearDestStopForGoal
+  );
+  const belowGoal =
+    effectiveArrivalSoc < targetDestinationSoc && !droppedNearEndStop;
+  const showWarning = !loading && (routeSummary.cannotCompleteSafely || belowGoal || routeSummary.hasLowSocWarning);
+  const showChargeAtHomeNote =
+    !loading &&
+    Boolean(routeSummary.homeChargingActive) &&
+    !routeSummary.cannotCompleteSafely &&
+    effectiveArrivalSoc >= 10 &&
+    (Boolean(routeSummary.droppedNearHomeStopForGoal) || effectiveArrivalSoc < 50);
+  const showChargeAtDestNote =
+    !loading &&
+    tripType === 'one-way' &&
+    Boolean(routeSummary.hasDestinationCharging) &&
+    !routeSummary.homeChargingActive &&
+    !routeSummary.cannotCompleteSafely &&
+    effectiveArrivalSoc >= 10;
+
+  const lowestDisplay = Math.max(0, routeSummary.lowestPointSoc);
+  const warningText = routeSummary.cannotCompleteSafely
+    ? `Can't do this trip safely with the available chargers (lowest battery: ${lowestDisplay}%).`
+    : belowGoal
+      ? `Estimated arrival is ${effectiveArrivalSoc}%, below your ${targetDestinationSoc}% goal.`
+      : routeSummary.recommendedMinStartingSoc > startingSoc && routeSummary.recommendedMinStartingSoc <= 100
+        ? `Battery drops close to 10%. Try starting with at least ${routeSummary.recommendedMinStartingSoc}%.`
+        : 'Battery drops low on this route.';
+
+  const sentences = useMemo(() => splitSentences(explanation), [explanation]);
+  const hasMoreTips = sentences.length > 3;
+  const displayedTips = showAllTips ? explanation : sentences.slice(0, 3).join(' ');
+
+  const googleMapsUrl = useMemo(() => {
+    const base = 'https://www.google.com/maps/dir/?api=1';
+    const origParam = `&origin=${encodeURIComponent(origin)}`;
+    const destParam = `&destination=${encodeURIComponent(tripType === 'two-way' ? origin : destination)}`;
+
+    const waypoints: string[] = routeSummary.stops.map(
+      s => `${s.station.position.lat},${s.station.position.lng}`
+    );
+    if (tripType === 'two-way' && destination) {
+      const midIdx = routeSummary.outboundStops.length;
+      const turnaroundLoc = destCoords ? `${destCoords.lat},${destCoords.lng}` : destination;
+      waypoints.splice(midIdx, 0, turnaroundLoc);
+    }
+
+    const wpParam = waypoints.length > 0 ? `&waypoints=${encodeURIComponent(waypoints.join('|'))}` : '';
+    return `${base}${origParam}${destParam}${wpParam}&travelmode=driving`;
+  }, [origin, destination, destCoords, tripType, routeSummary.stops, routeSummary.outboundStops.length]);
+
+  if (!origin || !destination) {
+    return null;
+  }
+
+  const showTimeline = routeSummary.stops.length > 0 || borderInfo.crossesBorder;
+  const outboundBorderLabel =
+    borderInfo.originCountry === 'CA' ? 'Canada → US' : 'US → Canada';
+  const returnBorderLabel =
+    borderInfo.destCountry === 'US' ? 'US → Canada' : 'Canada → US';
+
+  // Determine exact placement of border crossing row in outbound & return legs
+  const outboundBorderInsertIdx = borderInfo.crossesBorder
+    ? (() => {
+        const idx = routeSummary.outboundStops.findIndex(
+          s => detectNorthAmericaCountry(s.station.address, s.station.position) === borderInfo.destCountry
+        );
+        return idx === -1 ? routeSummary.outboundStops.length : idx;
+      })()
+    : -1;
+
+  const returnBorderInsertIdx =
+    borderInfo.crossesBorder && tripType === 'two-way'
+      ? (() => {
+          const idx = routeSummary.returnStops.findIndex(
+            s => detectNorthAmericaCountry(s.station.address, s.station.position) === borderInfo.originCountry
+          );
+          return idx === -1 ? routeSummary.returnStops.length : idx;
+        })()
+      : -1;
+
+  const renderStopRow = (stop: typeof routeSummary.stops[number], stopNumber: number, keyStr: string) => {
+    const isSelected = selectedStationId === stop.station.id;
+    const arrivalDisplay = stop.arrivalSoc <= 0 ? '0%' : `${stop.arrivalSoc}%`;
+
+    return (
+      <button
+        key={keyStr}
+        type="button"
+        onClick={() => onSelectStation(stop.station.id)}
+        className={`relative w-full min-h-[44px] text-left rounded-xl p-2.5 -ml-2.5 pl-2.5 transition-colors cursor-pointer block ${
+          isSelected
+            ? 'bg-cyan-500/10'
+            : 'hover:bg-slate-50 dark:hover:bg-[#111a2e]'
+        }`}
+      >
+        <span
+          className={`absolute -left-[22px] top-3 w-7 h-7 rounded-full flex items-center justify-center text-[13px] font-semibold tabular-nums ${
+            isSelected
+              ? 'bg-cyan-400 text-slate-950'
+              : 'bg-cyan-500 text-slate-950'
+          }`}
+        >
+          {stopNumber}
+        </span>
+
+        <div className="space-y-1">
+          <div className="text-[15px] font-semibold text-slate-900 dark:text-slate-100 leading-snug line-clamp-2 break-words">
+            {stop.station.name}
           </div>
 
-          {/* Journey Charge & Range Summary HUD */}
-          {!loading && (
-            <div className="bg-white dark:bg-[#0c1322] border border-slate-200 dark:border-cyan-500/25 rounded-2xl p-3 grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-sans shadow-sm dark:shadow-lg transition-colors">
-              <div className="bg-slate-50 dark:bg-[#080d1a] border border-slate-200 dark:border-slate-800 p-2 rounded-xl flex items-center space-x-2">
-                <div className="bg-cyan-100 dark:bg-cyan-500/10 p-1.5 rounded-lg text-cyan-700 dark:text-cyan-400 border border-cyan-200 dark:border-cyan-500/20 shrink-0">
-                  <Battery className="h-3.5 w-3.5" />
-                </div>
-                <div className="min-w-0">
-                  <span className="text-[9px] font-mono text-slate-500 dark:text-slate-400 uppercase block truncate">Start Charge</span>
-                  <span className="text-xs sm:text-sm font-extrabold text-cyan-700 dark:text-cyan-400 font-mono">{startingSoc}% SoC</span>
-                  <span className="text-[9px] font-mono text-slate-500 dark:text-slate-400 block truncate">~{formatDistance(startingRangeMiles, distanceUnit)}</span>
-                </div>
-              </div>
+          <div className="text-[13px] text-slate-500 dark:text-slate-400 tabular-nums">
+            {formatDistance(stop.distanceFromOriginMiles, distanceUnit)} from start
+          </div>
 
-              <div className="bg-slate-50 dark:bg-[#080d1a] border border-slate-200 dark:border-slate-800 p-2 rounded-xl flex items-center space-x-2">
-                <div className="bg-cyan-100 dark:bg-cyan-500/10 p-1.5 rounded-lg text-cyan-700 dark:text-cyan-400 border border-cyan-200 dark:border-cyan-500/20 shrink-0">
-                  <Clock className="h-3.5 w-3.5" />
-                </div>
-                <div className="min-w-0">
-                  <span className="text-[9px] font-mono text-slate-500 dark:text-slate-400 uppercase block truncate">Charging Time</span>
-                  <span className="text-xs sm:text-sm font-extrabold text-cyan-700 dark:text-cyan-400 font-mono truncate">
-                    {routeSummary.isDirectRoute ? '0 min (Direct)' : `${routeSummary.totalChargeMinutes} min`}
-                  </span>
-                  <span className="text-[9px] font-mono text-slate-500 dark:text-slate-400 block truncate">
-                    {routeSummary.isDirectRoute ? 'No stops needed' : `${routeSummary.stops.length} stop${routeSummary.stops.length !== 1 ? 's' : ''}`}
-                  </span>
-                </div>
-              </div>
+          <div className="text-[14px] text-slate-800 dark:text-slate-200 tabular-nums">
+            Arrive {arrivalDisplay} → charge to {stop.targetDepartureSoc}% · {stop.estimatedChargeMinutes} min
+          </div>
 
-              <div className="bg-slate-50 dark:bg-[#080d1a] border border-slate-200 dark:border-slate-800 p-2 rounded-xl flex items-center space-x-2">
-                <div className="bg-blue-100 dark:bg-blue-500/10 p-1.5 rounded-lg text-blue-700 dark:text-blue-400 border border-blue-200 dark:border-blue-500/20 shrink-0">
-                  <Compass className="h-3.5 w-3.5" />
-                </div>
-                <div className="min-w-0">
-                  <span className="text-[9px] font-mono text-slate-500 dark:text-slate-400 uppercase block truncate">
-                    {tripType === 'two-way' ? 'Round-Trip' : 'Distance'}
-                  </span>
-                  <span className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-slate-100 font-mono truncate">
-                    ~{formatDistance(routeSummary.totalDistanceMiles, distanceUnit, true)}
-                  </span>
-                  <span className="text-[9px] font-mono text-slate-500 dark:text-slate-400 block truncate">
-                    Total driving
-                  </span>
-                </div>
-              </div>
-
-              <div className="bg-slate-50 dark:bg-[#080d1a] border border-slate-200 dark:border-slate-800 p-2 rounded-xl flex items-center space-x-2">
-                <div className={`p-1.5 rounded-lg border shrink-0 ${
-                  routeSummary.destinationArrivalSoc >= targetDestinationSoc
-                    ? 'bg-emerald-100 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-500/20'
-                    : 'bg-cyan-100 dark:bg-cyan-500/10 text-cyan-700 dark:text-cyan-400 border-cyan-200 dark:border-cyan-500/20'
-                }`}>
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                </div>
-                <div className="min-w-0">
-                  <span className="text-[9px] font-mono text-slate-500 dark:text-slate-400 uppercase block truncate">
-                    {tripType === 'two-way' ? 'Turn / Final' : 'Arrival SoC'}
-                  </span>
-                  <span className="text-xs sm:text-sm font-extrabold text-emerald-700 dark:text-emerald-400 font-mono truncate">
-                    {tripType === 'two-way' 
-                      ? `${routeSummary.destinationArrivalSoc}% / ${routeSummary.returnArrivalSoc}%` 
-                      : `${routeSummary.destinationArrivalSoc}% SoC`}
-                  </span>
-                  <span className="text-[9px] font-mono text-slate-500 dark:text-slate-400 block truncate">
-                    Goal: {targetDestinationSoc}%
-                  </span>
-                </div>
-              </div>
+          {stop.arrivalSoc >= 20 && stop.arrivalSoc <= 25 && (
+            <div className="text-[12px] text-amber-600 dark:text-amber-400">
+              Tight margin — precondition before arriving
             </div>
           )}
 
-          {/* Low SoC Warning Banner */}
-          {!loading && routeSummary.hasLowSocWarning && (
-            <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-500/30 rounded-2xl p-3 flex items-start space-x-2.5 text-xs text-amber-900 dark:text-amber-200">
-              <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-              <div className="space-y-0.5">
-                <span className="font-bold text-amber-800 dark:text-amber-300 uppercase tracking-wider block font-mono text-[10px]">
-                  ⚠️ Low Battery Buffer Alert
-                </span>
-                <p className="leading-snug text-[11px]">
-                  Starting charge of <strong>{startingSoc}%</strong> drops low before reaching some stops. Increase starting charge to at least <strong>{routeSummary.recommendedMinStartingSoc}% SoC</strong>.
-                </p>
-              </div>
+          {stop.targetDepartureSoc > 80 && (
+            <div className="text-[12px] text-amber-600 dark:text-amber-400">
+              {tripType === 'two-way'
+                ? `Needed to get home at ${targetDestinationSoc}% · charging slows above 80%`
+                : `Needed to arrive at ${targetDestinationSoc}% · charging slows above 80%`}
             </div>
           )}
-        </div>
-      )}
 
-      {/* Main Results Display Box */}
-      <div className="bg-white dark:bg-[#090e1a]/85 border border-slate-200 dark:border-slate-800 rounded-3xl overflow-hidden shadow-sm dark:shadow-2xl flex flex-col relative transition-colors">
-        {loading ? (
-          <div className="flex flex-col items-center justify-center p-8 space-y-3 my-6">
-            <Compass className="h-9 w-9 text-cyan-600 dark:text-cyan-400 animate-spin" />
-            <div className="text-center space-y-1">
-              <span className="block text-xs font-mono tracking-widest text-slate-500 dark:text-slate-400 uppercase">CALCULATING ROUTE FEASIBILITY</span>
-              <p className="text-xs text-slate-600 dark:text-slate-300 font-sans">
-                Analyzing starting charge, distances, and optimal Tesla Superchargers...
-              </p>
-            </div>
-          </div>
-        ) : !origin || !destination ? (
-          <div className="flex flex-col items-center justify-center p-6 text-center max-w-md mx-auto space-y-3 my-6">
-            <div className="bg-cyan-100 dark:bg-cyan-500/10 p-4 rounded-2xl border border-cyan-300 dark:border-cyan-500/20 text-cyan-700 dark:text-cyan-400">
-              <Navigation className="h-6 w-6 stroke-[1.5]" />
-            </div>
-            <div>
-              <h3 className="text-sm font-extrabold text-slate-900 dark:text-white uppercase tracking-wider font-sans">
-                NACS Route & Battery Destination Planner
-              </h3>
-              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed mt-1 font-sans">
-                Choose a popular corridor above or enter custom cities to calculate exact arrival charge and charging stops.
-              </p>
-            </div>
-          </div>
-        ) : routeSummary.isDirectRoute ? (
-          /* ZERO STOPS REQUIRED VIEW: Dedicated direct trip view */
-          <div className="p-4 sm:p-5 space-y-4">
-            <div className="bg-gradient-to-r from-emerald-50 via-teal-50 to-cyan-50 dark:from-emerald-950/40 dark:via-[#0a1624] dark:to-cyan-950/30 border border-emerald-300 dark:border-emerald-500/30 rounded-2xl p-4 relative overflow-hidden shadow-sm">
-              <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-3">
-                <div className="flex items-start space-x-3">
-                  <div className="bg-emerald-100 dark:bg-emerald-500/15 p-2 rounded-xl border border-emerald-300 dark:border-emerald-500/30 text-emerald-700 dark:text-emerald-400 shrink-0">
-                    <ShieldCheck className="h-6 w-6" />
-                  </div>
-                  <div className="space-y-0.5">
-                    <div className="flex items-center space-x-2">
-                      <span className="text-[10px] font-mono font-bold text-emerald-800 dark:text-emerald-400 uppercase tracking-widest bg-emerald-100 dark:bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-300 dark:border-emerald-500/20">
-                        Zero Charging Stops Needed
-                      </span>
-                    </div>
-                    <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
-                      No charging stops are required for this {tripType === 'two-way' ? 'round trip' : 'trip'}!
-                    </h3>
-                    <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed font-sans">
-                      Starting at <strong className="text-emerald-700 dark:text-emerald-400 font-mono">{startingSoc}% SoC</strong> gives you ~<strong className="text-emerald-700 dark:text-emerald-300 font-mono">{formatDistance(startingRangeMiles, distanceUnit, true)}</strong> of range, which comfortably covers this <strong className="text-slate-900 dark:text-white font-mono">~{formatDistance(routeSummary.totalDistanceMiles, distanceUnit, true)}</strong> corridor without stops.
-                    </p>
-                  </div>
-                </div>
-
-                <div className="bg-white dark:bg-[#070c17] border border-emerald-300 dark:border-emerald-500/30 p-3 rounded-xl text-center shrink-0 min-w-[140px] self-stretch md:self-auto flex flex-col justify-center shadow-sm">
-                  <span className="text-[9px] font-mono text-slate-500 dark:text-slate-400 uppercase block font-bold">
-                    {tripType === 'two-way' ? 'Return SoC' : 'Arrival SoC'}
-                  </span>
-                  <span className="text-xl font-black text-emerald-700 dark:text-emerald-400 font-mono my-0.5">
-                    {tripType === 'two-way' ? `${routeSummary.returnArrivalSoc}%` : `${routeSummary.destinationArrivalSoc}%`}
-                  </span>
-                  <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
-                    Goal: {targetDestinationSoc}%
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            {/* Destination Goal Selector Box */}
-            <div className="bg-slate-50 dark:bg-[#0d1424] border border-slate-200 dark:border-cyan-500/30 rounded-2xl p-3.5 space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-mono font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
-                  <Target className="h-4 w-4 text-cyan-600 dark:text-cyan-400" />
-                  Desired Arrival Charge at {destination}:
-                </span>
-                <span className="text-xs font-mono font-extrabold text-cyan-700 dark:text-cyan-300">
-                  {targetDestinationSoc}% SoC
-                </span>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {[
-                  { label: `${routeSummary.directArrivalSoc}% (Direct)`, val: routeSummary.directArrivalSoc },
-                  { label: '50%', val: 50 },
-                  { label: '70%', val: 70 },
-                  { label: '80%', val: 80 },
-                  { label: '85% (Return)', val: 85 }
-                ].map((item) => (
-                  <button
-                    key={item.val}
-                    type="button"
-                    onClick={() => setTargetDestinationSoc(item.val)}
-                    className={`px-2.5 py-1 rounded-lg text-xs font-mono font-bold transition-all border cursor-pointer ${
-                      targetDestinationSoc === item.val
-                        ? 'bg-cyan-500 text-slate-950 border-cyan-400 shadow-sm font-black'
-                        : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white border-slate-200 dark:border-slate-800'
-                    }`}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Optional Nearby Corridor Superchargers Collapsible */}
-            {filteredStations.length > 0 && (
-              <div className="border border-slate-200 dark:border-slate-800 rounded-2xl bg-slate-50 dark:bg-[#070b14]/60 overflow-hidden">
-                <button
-                  type="button"
-                  onClick={() => setShowOptionalStations(!showOptionalStations)}
-                  className="w-full px-3.5 py-2.5 flex items-center justify-between text-xs font-mono text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 transition-colors cursor-pointer"
-                >
-                  <div className="flex items-center space-x-1.5">
-                    <Compass className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-400" />
-                    <span className="font-bold uppercase tracking-wider">
-                      {filteredStations.length} Nearby Superchargers (Optional Contingency)
-                    </span>
-                  </div>
-                  {showOptionalStations ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-                </button>
-
-                {showOptionalStations && (
-                  <div className="p-3 border-t border-slate-200 dark:border-slate-850 divide-y divide-slate-200 dark:divide-slate-850 space-y-1.5">
-                    {filteredStations.slice(0, 5).map((station, idx) => (
-                      <div 
-                        key={station.id} 
-                        onClick={() => onSelectStation(station.id)}
-                        className="pt-1.5 flex items-center justify-between text-xs cursor-pointer hover:text-cyan-600 dark:hover:text-cyan-400 transition-colors"
-                      >
-                        <div className="flex items-center space-x-2">
-                          <span className="text-[10px] font-mono bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 px-1 py-0.2 rounded text-slate-600 dark:text-slate-400">#{idx + 1}</span>
-                          <div>
-                            <span className="font-bold text-slate-800 dark:text-slate-200">{station.name}</span>
-                            <span className="text-[10px] text-slate-500 dark:text-slate-400 block font-mono">{station.address}</span>
-                          </div>
-                        </div>
-                        <div className="text-right font-mono text-[11px]">
-                          <span className="text-cyan-700 dark:text-cyan-400 font-bold">{station.speedKw} kW</span>
-                          <span className="text-slate-500 dark:text-slate-400 block text-[9px]">{station.availableStalls}/{station.totalStalls} open</span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
+          <div>
+            {stop.station.plugAndCharge ? (
+              <span className="inline-block text-[12px] font-semibold text-emerald-600 dark:text-emerald-400">
+                Plug and Charge
+              </span>
+            ) : (
+              <span className="inline-block text-[12px] font-semibold text-amber-600 dark:text-amber-400">
+                Needs Tesla app
+              </span>
             )}
           </div>
-        ) : routeSummary.stops.length === 0 ? (
-          stopsPreference === 0 ? (
-            /* User explicitly picked 0 stops but battery is deficient or below target */
-            <div className="flex flex-col items-center justify-center p-6 text-center space-y-3 max-w-md mx-auto my-6 bg-amber-50 dark:bg-amber-950/20 border border-amber-300 dark:border-amber-500/30 rounded-2xl">
-              <AlertCircle className="h-8 w-8 text-amber-500 stroke-[1.5]" />
-              <div className="space-y-1 font-sans">
-                <h4 className="text-sm font-extrabold text-slate-900 dark:text-white uppercase">Charging Required To Reach Goal</h4>
-                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed font-sans">
-                  You selected 0 charging stops (direct drive). However, arriving with your desired <strong className="text-slate-900 dark:text-white font-mono">{targetDestinationSoc}% SoC</strong> at {destination} requires at least one charging top-up (direct arrival is ~<strong className="text-amber-600 dark:text-amber-400 font-mono">{routeSummary.directArrivalSoc <= 0 ? '0% / Depleted' : `${routeSummary.directArrivalSoc}%`}</strong>).
-                </p>
+        </div>
+      </button>
+    );
+  };
+
+  const renderBorderRow = (directionLabel: string, keyStr: string) => (
+    <div key={keyStr} className="relative flex items-start justify-between gap-2 min-h-[36px] py-1">
+      <span
+        className="absolute -left-8 top-1 w-7 h-7 rounded-full bg-slate-100 dark:bg-[#111a2e] border border-slate-300 dark:border-slate-700 flex items-center justify-center"
+        aria-hidden="true"
+      >
+        <ShieldAlert className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
+      </span>
+      <div className="min-w-0">
+        <div className="text-[14px] font-semibold text-slate-800 dark:text-slate-200 leading-snug">
+          Border crossing
+        </div>
+        <div className="text-[12px] text-slate-500 dark:text-slate-400">
+          {directionLabel} · wait times vary
+        </div>
+      </div>
+      <div className="text-[13px] text-slate-500 dark:text-slate-400 tabular-nums shrink-0 pt-0.5">
+        ~30 min
+      </div>
+    </div>
+  );
+
+  return (
+    <section className="bg-white dark:bg-[#0c1322] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-4">
+      {loading ? (
+        <div className="py-8 text-center space-y-2">
+          <div className="w-6 h-6 border-2 border-cyan-500 border-t-transparent rounded-full animate-spin mx-auto" />
+          <p className="text-[15px] text-slate-600 dark:text-slate-300">
+            Calculating route and charging stops...
+          </p>
+        </div>
+      ) : (
+        <>
+          {/* 1. Hero Line (ONLY place stop count / No stops needed appears on the page) */}
+          {routeSummary.isDirectRoute ? (
+            <div className="flex items-center gap-3">
+              <CheckCircle2 className="w-7 h-7 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              <div>
+                <div className="text-[24px] sm:text-[28px] font-semibold leading-tight text-slate-900 dark:text-slate-100">
+                  No stops needed
+                </div>
+                <div className="text-[13px] text-slate-500 dark:text-slate-400">
+                  Drive straight there
+                </div>
               </div>
-              <button
-                type="button"
-                onClick={() => onStopsPreferenceChange?.('auto')}
-                className="bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-mono font-bold py-2 px-4 rounded-xl transition-all shadow-sm cursor-pointer"
-              >
-                Auto-Plan Charging Stops
-              </button>
+            </div>
+          ) : routeSummary.stops.length > 0 ? (
+            <div className="flex items-baseline gap-2.5">
+              <span className="text-[32px] font-semibold tabular-nums leading-none text-cyan-600 dark:text-cyan-400">
+                {routeSummary.stops.length}
+              </span>
+              <span className="text-[22px] font-semibold leading-tight text-slate-900 dark:text-slate-100">
+                {routeSummary.stops.length === 1 ? 'charging stop' : 'charging stops'}
+              </span>
             </div>
           ) : allStations.length > 0 && filteredStations.length === 0 ? (
-            /* Filter options too narrow */
-            <div className="flex flex-col items-center justify-center p-6 text-center space-y-3 max-w-sm mx-auto my-6">
-              <SlidersHorizontal className="h-8 w-8 text-amber-500 stroke-[1.5]" />
-              <div className="space-y-1 font-sans">
-                <h4 className="text-xs font-extrabold text-slate-900 dark:text-white uppercase">Filter criteria too strict</h4>
-                <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed font-sans">
-                  No stations match your criteria. Try decreasing required speed or stall requirements.
-                </p>
+            <div className="space-y-2">
+              <div className="text-[20px] font-semibold text-slate-900 dark:text-slate-100">
+                No chargers match your filters
               </div>
               <button
                 type="button"
                 onClick={onResetFilters}
-                className="bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-cyan-500 text-cyan-700 dark:text-cyan-400 text-[10px] uppercase tracking-wider py-1.5 px-3 rounded-lg transition-all font-mono cursor-pointer font-bold"
+                className="min-h-[44px] px-4 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-[14px] transition-colors cursor-pointer"
               >
-                Reset Filters to Default
+                Reset filters
               </button>
             </div>
           ) : (
-            /* No corridor stations matched */
-            <div className="flex flex-col items-center justify-center p-6 text-center space-y-3 max-w-md mx-auto my-6">
-              <Compass className="h-8 w-8 text-cyan-500 stroke-[1.5]" />
-              <div className="space-y-1 font-sans">
-                <h4 className="text-xs font-extrabold text-slate-900 dark:text-white uppercase">No Stations Available Along Corridor</h4>
-                <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed font-sans">
-                  No Tesla Superchargers open to non-Tesla EVs were found within 70 miles of this route corridor.
-                </p>
+            <div className="text-[20px] font-semibold text-slate-900 dark:text-slate-100">
+              No corridor stations found
+            </div>
+          )}
+
+          {/* 2. Stat Tiles */}
+          <div className="grid grid-cols-2 gap-3">
+            <div className="bg-slate-50 dark:bg-[#111a2e] rounded-xl p-3">
+              <div className="text-[13px] text-slate-500 dark:text-slate-400">
+                You'll arrive at
+              </div>
+              <div className={`text-[20px] font-semibold tabular-nums mt-0.5 ${
+                belowGoal
+                  ? 'text-amber-600 dark:text-amber-400'
+                  : 'text-emerald-600 dark:text-emerald-400'
+              }`}>
+                {effectiveArrivalSoc}%
+              </div>
+              {tripType === 'two-way' && (
+                <div className="text-[12px] text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
+                  Turnaround {routeSummary.destinationArrivalSoc}%
+                </div>
+              )}
+            </div>
+
+            <div className="bg-slate-50 dark:bg-[#111a2e] rounded-xl p-3">
+              <div className="text-[13px] text-slate-500 dark:text-slate-400">
+                Distance
+              </div>
+              <div className="text-[20px] font-semibold tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
+                {formatDistance(routeSummary.totalDistanceMiles, distanceUnit)}
               </div>
             </div>
-          )
-        ) : (
-          /* REQUIRED / PLANNED CHARGING STOPS TABLE */
-          <div className="overflow-auto relative z-10 select-none">
-            {/* Target SoC banner if applicable */}
-            {targetDestinationSoc > routeSummary.directArrivalSoc && (
-              <div className="bg-cyan-50 dark:bg-cyan-950/30 border-b border-cyan-200 dark:border-cyan-500/20 px-4 py-2 flex items-center justify-between text-xs">
-                <div className="flex items-center space-x-2 text-cyan-800 dark:text-cyan-300">
-                  <Target className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-400 shrink-0" />
-                  <span>
-                    Stops calculated to arrive with at least <strong>{targetDestinationSoc}% SoC</strong> at destination.
-                  </span>
+
+            {routeSummary.stops.length > 0 && (
+              <div className="bg-slate-50 dark:bg-[#111a2e] rounded-xl p-3">
+                <div className="text-[13px] text-slate-500 dark:text-slate-400">
+                  Charging time
                 </div>
-                <span className="text-[9px] font-mono text-cyan-800 dark:text-cyan-300 bg-cyan-100 dark:bg-cyan-500/10 px-2 py-0.5 rounded border border-cyan-300 dark:border-cyan-500/20 font-bold">
-                  Target Plan
-                </span>
+                <div className="mt-0.5 flex flex-wrap items-baseline gap-x-1.5">
+                  <span className="text-[20px] font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                    {formatDuration(sumStopChargeMinutes)}
+                  </span>
+                  {isColdWeatherActive && (
+                    <span className="text-[12px] text-slate-500 dark:text-slate-400">
+                      (cold weather)
+                    </span>
+                  )}
+                </div>
               </div>
             )}
 
-            {/* Desktop Table */}
-            <table className="w-full text-left border-collapse text-xs select-text hidden md:table font-sans">
-              <thead>
-                <tr className="bg-slate-100 dark:bg-slate-950/90 text-slate-700 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800 font-mono tracking-wide text-[10px] uppercase">
-                  <th className="py-3 pl-4 pr-2 font-bold text-center w-10">#</th>
-                  <th className="py-3 px-2.5 font-bold">Supercharger Station</th>
-                  {tripType === 'two-way' && <th className="py-3 px-2 font-bold text-center">Leg</th>}
-                  <th className="py-3 px-2 font-bold text-center">Arrival SoC</th>
-                  <th className="py-3 px-2 font-bold text-center">Departure Goal</th>
-                  <th className="py-3 px-2 font-bold text-center">Est. Time</th>
-                  <th className="py-3 px-2 font-bold text-center">Speed</th>
-                  <th className="py-3 pr-4 pl-2 font-bold">Billing</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200 dark:divide-slate-850 bg-white dark:bg-slate-950/15">
-                {routeSummary.stops.map((stop, index) => {
-                  const station = stop.station;
-                  const isSelected = selectedStationId === station.id;
-                  const arrivalSoc = stop.arrivalSoc;
-                  const targetDepartureSoc = stop.targetDepartureSoc;
-                  const chargeNeededPercent = stop.chargeNeededPercent;
-                  const estimatedChargeMinutes = stop.estimatedChargeMinutes;
-                  const isReturnLeg = stop.legType === 'return';
+            {(routeSummary.stops.length > 0 || borderInfo.crossesBorder) && (
+              <div className={`bg-slate-50 dark:bg-[#111a2e] rounded-xl p-3 ${routeSummary.stops.length === 0 ? 'col-span-2' : ''}`}>
+                <div className="text-[13px] text-slate-500 dark:text-slate-400">
+                  Total trip time
+                </div>
+                <div className="text-[20px] font-semibold tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
+                  {formatDuration(totalTripMinutes)}
+                </div>
+                {borderInfo.crossesBorder && (
+                  <div className="text-[12px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    Includes {borderInfo.totalBorderMinutes} min border ({borderInfo.crossingCount}×30 min, varies)
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
 
-                  return (
-                    <tr 
-                      key={`${station.id}-${index}`}
-                      onClick={() => onSelectStation(station.id)}
-                      className={`hover:bg-cyan-50 dark:hover:bg-cyan-500/10 cursor-pointer transition-colors duration-150 ${
-                        isSelected ? 'bg-cyan-50/80 dark:bg-cyan-950/20 text-slate-900 dark:text-white' : 'text-slate-800 dark:text-slate-300'
-                      }`}
-                    >
-                      <td className="py-3 pl-4 pr-2 text-center">
-                        <span className={`inline-flex items-center justify-center font-mono font-extrabold text-[11px] rounded-full h-6 w-6 border ${
-                          isSelected 
-                            ? 'bg-cyan-500 text-slate-950 border-cyan-400 shadow-sm' 
-                            : isReturnLeg
-                            ? 'bg-purple-100 dark:bg-purple-900/60 text-purple-800 dark:text-purple-200 border-purple-300 dark:border-purple-500/40'
-                            : 'bg-slate-100 dark:bg-[#111724] text-slate-700 dark:text-slate-400 border-slate-300 dark:border-slate-850'
-                        }`}>
-                          {index + 1}
-                        </span>
-                      </td>
+          {/* 3. Amber Warning Line */}
+          {showWarning && (
+            <div className="flex items-start gap-2.5 bg-amber-500/10 text-amber-700 dark:text-amber-300 rounded-xl px-3 py-2.5 text-[13px]">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{warningText}</span>
+            </div>
+          )}
 
-                      <td className="py-3 px-2.5">
-                        <div className="font-extrabold text-slate-900 dark:text-slate-100 flex items-center gap-1">
-                          <span>{station.name}</span>
-                          {station.chargerType === 'V4 Supercharger' && (
-                            <span className="bg-purple-100 dark:bg-purple-500/15 text-purple-800 dark:text-purple-400 border border-purple-300 dark:border-purple-500/30 text-[9px] font-mono px-1 py-0.2 rounded font-bold">
-                              V4
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-[10px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5 font-mono">
-                          <span>{station.address}</span>
-                          <span>•</span>
-                          <span className="text-cyan-700 dark:text-cyan-400/80">+{formatDistance(stop.distanceFromPrevMiles, distanceUnit)}</span>
-                        </div>
-                      </td>
+          {/* Home charging note */}
+          {showChargeAtHomeNote && (
+            <div className="flex items-start gap-2.5 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 rounded-xl px-3 py-2.5 text-[13px]">
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>You&apos;ll get home at {effectiveArrivalSoc}% — charge at home.</span>
+            </div>
+          )}
 
-                      {tripType === 'two-way' && (
-                        <td className="py-3 px-2 text-center">
-                          <span className={`text-[9px] font-mono px-2 py-0.5 rounded-full font-bold border ${
-                            isReturnLeg
-                              ? 'bg-purple-100 dark:bg-purple-500/15 text-purple-800 dark:text-purple-300 border-purple-300 dark:border-purple-500/30'
-                              : 'bg-cyan-100 dark:bg-cyan-500/15 text-cyan-800 dark:text-cyan-300 border-cyan-300 dark:border-cyan-500/30'
-                          }`}>
-                            {isReturnLeg ? 'Return' : 'Outbound'}
-                          </span>
-                        </td>
-                      )}
+          {/* Destination charging note (one-way) */}
+          {showChargeAtDestNote && (
+            <div className="flex items-start gap-2.5 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 rounded-xl px-3 py-2.5 text-[13px]">
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>You&apos;ll arrive at {effectiveArrivalSoc}% — charge at destination.</span>
+            </div>
+          )}
 
-                      <td className="py-3 px-2 text-center">
-                        <span className={`font-mono font-extrabold text-xs px-2 py-0.5 rounded-lg border inline-block ${
-                          stop.arrivalCritical
-                            ? 'bg-red-100 dark:bg-red-500/15 text-red-800 dark:text-red-400 border-red-300 dark:border-red-500/30'
-                            : stop.arrivalWarning
-                            ? 'bg-amber-100 dark:bg-amber-500/15 text-amber-800 dark:text-amber-400 border-amber-300 dark:border-amber-500/30'
-                            : 'bg-emerald-100 dark:bg-emerald-500/10 text-emerald-800 dark:text-emerald-400 border-emerald-300 dark:border-emerald-500/25'
-                        }`}
-                        title={arrivalSoc <= 0 ? `Battery depleted before arrival (deficit of ${Math.abs(arrivalSoc)}% below 0)` : `Arrival SoC: ${arrivalSoc}%`}
-                        >
-                          {arrivalSoc <= 0 ? '0% (Deficit)' : `${arrivalSoc}%`}
-                        </span>
-                      </td>
+          {/* 4. Stop & Border Timeline */}
+          {showTimeline && (
+            <div className="pt-1">
+              <div className="relative pl-8 space-y-4">
+                {/* Vertical connector line */}
+                <div
+                  className="absolute left-[13px] top-3 bottom-3 w-px bg-slate-200 dark:bg-slate-800"
+                  aria-hidden="true"
+                />
 
-                      <td className="py-3 px-2 text-center">
-                        {chargeNeededPercent > 0 ? (
-                          <div>
-                            <span className="font-mono font-black text-cyan-700 dark:text-cyan-300 text-xs block">
-                              To {targetDepartureSoc}%
-                            </span>
-                            <span className="text-[9px] font-mono text-cyan-600 dark:text-cyan-400/80 block">
-                              (+{chargeNeededPercent}%)
-                            </span>
-                          </div>
-                        ) : (
-                          <span className="font-mono text-emerald-700 dark:text-emerald-400 font-bold text-[10px]">
-                            Direct (+0%)
-                          </span>
-                        )}
-                      </td>
-
-                      <td className="py-3 px-2 text-center font-mono">
-                        {estimatedChargeMinutes > 0 ? (
-                          <span className="font-extrabold text-slate-900 dark:text-white text-xs flex items-center justify-center gap-0.5">
-                            <Clock className="h-3 w-3 text-cyan-600 dark:text-cyan-400" />
-                            ~{estimatedChargeMinutes}m
-                          </span>
-                        ) : (
-                          <span className="text-slate-400 text-xs">0m</span>
-                        )}
-                      </td>
-
-                      <td className="py-3 px-2 text-center font-mono">
-                        <span className="font-extrabold text-cyan-700 dark:text-cyan-400 text-xs">
-                          {station.speedKw} kW
-                        </span>
-                      </td>
-
-                      <td className="py-3 pr-4 pl-2">
-                        {station.plugAndCharge ? (
-                          <span className="text-emerald-700 dark:text-emerald-300 bg-emerald-100 dark:bg-emerald-500/15 border border-emerald-300 dark:border-emerald-500/30 px-1.5 py-0.5 rounded font-mono text-[9px] font-bold flex items-center gap-1 w-fit">
-                            <Zap className="h-2.5 w-2.5" />
-                            Plug & Charge
-                          </span>
-                        ) : (
-                          <span className="text-slate-500 font-mono text-[9px]">Toyota App</span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-
-            {/* Mobile Cards */}
-            <div className="md:hidden divide-y divide-slate-200 dark:divide-slate-800">
-              {routeSummary.stops.map((stop, index) => {
-                const station = stop.station;
-                const isSelected = selectedStationId === station.id;
-                const isReturnLeg = stop.legType === 'return';
-
-                return (
-                  <div
-                    key={`${station.id}-${index}`}
-                    onClick={() => onSelectStation(station.id)}
-                    className={`p-3 space-y-2 font-sans ${
-                      isSelected ? 'bg-cyan-50 dark:bg-cyan-950/20' : 'bg-transparent'
-                    }`}
+                {/* Start row */}
+                <div className="relative flex items-start justify-between gap-2 min-h-[36px] pt-0.5">
+                  <span
+                    className="absolute -left-8 top-0.5 w-7 h-7 rounded-full bg-emerald-500/15 border border-emerald-500 flex items-center justify-center"
+                    aria-hidden="true"
                   >
-                    <div className="flex items-start justify-between">
-                      <div className="flex items-center space-x-2">
-                        <span className={`inline-flex items-center justify-center font-mono font-extrabold text-xs rounded-full h-5 w-5 ${
-                          isReturnLeg ? 'bg-purple-600 text-white' : 'bg-cyan-500 text-slate-950'
-                        }`}>
-                          {index + 1}
-                        </span>
-                        <div>
-                          <h4 className="font-extrabold text-slate-900 dark:text-slate-100 text-xs">{station.name}</h4>
-                          <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono">
-                            {station.address} • +{formatDistance(stop.distanceFromPrevMiles, distanceUnit)}
-                          </span>
-                        </div>
-                      </div>
-                      <span className="font-mono text-cyan-700 dark:text-cyan-400 font-bold text-xs">{station.speedKw} kW</span>
-                    </div>
+                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" />
+                  </span>
+                  <div className="text-[15px] font-semibold text-slate-900 dark:text-slate-100 leading-snug line-clamp-2 break-words min-w-0">
+                    {shortOrigin}
+                  </div>
+                  <div className="text-[13px] text-slate-500 dark:text-slate-400 tabular-nums shrink-0 pt-0.5">
+                    Start · {startingSoc}%
+                  </div>
+                </div>
 
-                    <div className="grid grid-cols-3 gap-1.5 text-center bg-slate-100 dark:bg-[#070b14] p-1.5 rounded-xl border border-slate-200 dark:border-slate-800 font-mono text-xs">
-                      <div>
-                        <span className="text-[8px] text-slate-500 uppercase block">Arrival</span>
-                        <span className={`font-bold ${
-                          stop.arrivalCritical
-                            ? 'text-red-700 dark:text-red-400'
-                            : stop.arrivalWarning
-                            ? 'text-amber-700 dark:text-amber-400'
-                            : 'text-emerald-700 dark:text-emerald-400'
-                        }`}>
-                          {stop.arrivalSoc <= 0 ? '0% (Deficit)' : `${stop.arrivalSoc}%`}
-                        </span>
-                      </div>
-                      <div>
-                        <span className="text-[8px] text-slate-500 uppercase block">Charge To</span>
-                        <span className="font-bold text-cyan-700 dark:text-cyan-300">{stop.targetDepartureSoc}%</span>
-                      </div>
-                      <div>
-                        <span className="text-[8px] text-slate-500 uppercase block">Time</span>
-                        <span className="font-bold text-slate-900 dark:text-white">~{stop.estimatedChargeMinutes}m</span>
-                      </div>
+                {/* Outbound Charging Stops + Border Crossing */}
+                {routeSummary.outboundStops.map((stop, idx) => (
+                  <React.Fragment key={`${stop.station.id}-out-wrap-${idx}`}>
+                    {borderInfo.crossesBorder && idx === outboundBorderInsertIdx &&
+                      renderBorderRow(outboundBorderLabel, 'border-outbound')}
+                    {renderStopRow(stop, idx + 1, `${stop.station.id}-out-${idx}`)}
+                  </React.Fragment>
+                ))}
+                {borderInfo.crossesBorder &&
+                  outboundBorderInsertIdx === routeSummary.outboundStops.length &&
+                  renderBorderRow(outboundBorderLabel, 'border-outbound-end')}
+
+                {/* Turnaround row (Round trip only) */}
+                {tripType === 'two-way' && (
+                  <div className="relative flex items-start justify-between gap-2 min-h-[36px] pt-0.5">
+                    <span
+                      className="absolute -left-8 top-0.5 w-7 h-7 rounded-full bg-amber-500/15 border border-amber-500 flex items-center justify-center"
+                      aria-hidden="true"
+                    >
+                      <span className="w-2.5 h-2.5 rounded-full bg-amber-500" />
+                    </span>
+                    <div className="text-[15px] font-semibold text-slate-900 dark:text-slate-100 leading-snug line-clamp-2 break-words min-w-0">
+                      {shortDestination}
+                    </div>
+                    <div className="text-[13px] text-slate-500 dark:text-slate-400 tabular-nums shrink-0 pt-0.5">
+                      Turnaround · {routeSummary.destinationArrivalSoc}%
                     </div>
                   </div>
-                );
-              })}
+                )}
+
+                {/* Return Charging Stops + Border Crossing (Round trip only) */}
+                {tripType === 'two-way' && routeSummary.returnStops.map((stop, idx) => (
+                  <React.Fragment key={`${stop.station.id}-ret-wrap-${idx}`}>
+                    {borderInfo.crossesBorder && idx === returnBorderInsertIdx &&
+                      renderBorderRow(returnBorderLabel, 'border-return')}
+                    {renderStopRow(
+                      stop,
+                      routeSummary.outboundStops.length + idx + 1,
+                      `${stop.station.id}-ret-${idx}`
+                    )}
+                  </React.Fragment>
+                ))}
+                {tripType === 'two-way' &&
+                  borderInfo.crossesBorder &&
+                  returnBorderInsertIdx === routeSummary.returnStops.length &&
+                  renderBorderRow(returnBorderLabel, 'border-return-end')}
+
+                {/* Final endpoint row (Home for round trip, Destination for one-way) */}
+                <div className="relative flex items-start justify-between gap-2 min-h-[36px] pt-0.5">
+                  <span
+                    className={`absolute -left-8 top-0.5 w-7 h-7 rounded-full border flex items-center justify-center ${
+                      tripType === 'two-way'
+                        ? 'bg-emerald-500/15 border-emerald-500'
+                        : 'bg-red-500/15 border-red-500'
+                    }`}
+                    aria-hidden="true"
+                  >
+                    <span
+                      className={`w-2.5 h-2.5 rounded-full ${
+                        tripType === 'two-way' ? 'bg-emerald-500' : 'bg-red-500'
+                      }`}
+                    />
+                  </span>
+                  <div className="text-[15px] font-semibold text-slate-900 dark:text-slate-100 leading-snug line-clamp-2 break-words min-w-0">
+                    {tripType === 'two-way' ? shortOrigin : shortDestination}
+                  </div>
+                  <div className="text-[13px] text-slate-500 dark:text-slate-400 tabular-nums shrink-0 pt-0.5">
+                    {tripType === 'two-way' ? 'Home' : 'Arrive'} · {effectiveArrivalSoc}%
+                  </div>
+                </div>
+              </div>
             </div>
+          )}
+
+          {/* 5. Compact Map Preview (160px tall, tap to expand) */}
+          <RouteMap
+            originName={origin}
+            destinationName={destination}
+            originCoords={originCoords}
+            destCoords={destCoords}
+            allCorridorStations={mapCorridorStations}
+            calculatedStops={routeSummary.stops}
+            isDirectRoute={routeSummary.isDirectRoute}
+            targetDestinationSoc={targetDestinationSoc}
+            selectedStationId={selectedStationId}
+            onSelectStation={onSelectStation}
+            tripType={tripType}
+            returnArrivalSoc={routeSummary.returnArrivalSoc}
+            unit={distanceUnit}
+            theme={theme}
+            showOptionalStations={showOptionalStations}
+            maxChargeRateKw={specs.maxChargeRateKw}
+            vehicleModel={specs.model}
+          />
+
+          {/* 6. Collapsible Rows (collapsed by default) */}
+          <div className="divide-y divide-slate-200 dark:divide-slate-800 border-t border-slate-200 dark:border-slate-800">
+            {/* Backup chargers (N) */}
+            <div>
+              <button
+                type="button"
+                onClick={() => setBackupOpen(!backupOpen)}
+                className="w-full min-h-[48px] py-2 flex items-center justify-between text-left text-[15px] font-semibold text-slate-900 dark:text-slate-100 cursor-pointer"
+                aria-expanded={backupOpen}
+              >
+                <span>Backup chargers ({backupEntries.length})</span>
+                {backupOpen ? (
+                  <ChevronUp className="w-4 h-4 text-slate-500 shrink-0" />
+                ) : (
+                  <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
+                )}
+              </button>
+
+              {backupOpen && (
+                <div className="pb-3 space-y-2">
+                  <p className="text-[12px] text-slate-500 dark:text-slate-400">
+                    Your {specs.model} charges at up to {specs.maxChargeRateKw} kW
+                  </p>
+                  {backupEntries.length === 0 ? (
+                    <p className="text-[13px] text-slate-500 dark:text-slate-400">
+                      No backup Superchargers within {formatDistance(10 / KM_PER_MILE, distanceUnit)} of this route.
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-slate-200 dark:divide-slate-800">
+                      {backupEntries.map((entry) => {
+                        const { station, distFromStartMiles, detourMiles } = entry;
+                        return (
+                          <button
+                            key={station.id}
+                            type="button"
+                            onClick={() => onSelectStation(station.id)}
+                            className={`w-full min-h-[44px] py-2.5 text-left flex items-center justify-between gap-3 transition-colors cursor-pointer ${
+                              selectedStationId === station.id
+                                ? 'text-cyan-600 dark:text-cyan-400'
+                                : 'hover:text-cyan-600 dark:hover:text-cyan-400'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="text-[14px] font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                {station.name}
+                              </div>
+                              <div className="text-[12px] text-slate-500 dark:text-slate-400 truncate">
+                                {station.address}
+                              </div>
+                              <div className="text-[12px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                                {formatDistance(distFromStartMiles, distanceUnit)} from start · {formatDistance(detourMiles, distanceUnit)} detour
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Elevation and energy */}
+            {routeSummary.totalDistanceMiles > 0 && (
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setElevationOpen(!elevationOpen)}
+                  className="w-full min-h-[48px] py-2 flex items-center justify-between text-left text-[15px] font-semibold text-slate-900 dark:text-slate-100 cursor-pointer"
+                  aria-expanded={elevationOpen}
+                >
+                  <span>Elevation and energy</span>
+                  {elevationOpen ? (
+                    <ChevronUp className="w-4 h-4 text-slate-500 shrink-0" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
+                  )}
+                </button>
+
+                {elevationOpen && (
+                  <div className="pb-4 pt-1">
+                    <ElevationProfile
+                      originName={origin}
+                      destinationName={destination}
+                      originCoords={originCoords}
+                      destCoords={destCoords}
+                      totalDistanceMiles={routeSummary.totalDistanceMiles}
+                      calculatedStops={routeSummary.stops}
+                      specs={specs}
+                      weatherAdjustment={weatherAdjustment}
+                      startingSoc={startingSoc}
+                      tripType={tripType}
+                      unit={distanceUnit}
+                      theme={theme}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Charging tips (Gemini) */}
+            {explanation && (
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setTipsOpen(!tipsOpen)}
+                  className="w-full min-h-[48px] py-2 flex items-center justify-between text-left text-[15px] font-semibold text-slate-900 dark:text-slate-100 cursor-pointer"
+                  aria-expanded={tipsOpen}
+                >
+                  <span>Charging tips</span>
+                  {tipsOpen ? (
+                    <ChevronUp className="w-4 h-4 text-slate-500 shrink-0" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
+                  )}
+                </button>
+
+                {tipsOpen && (
+                  <div className="pb-3 space-y-2">
+                    <p className="text-[15px] leading-relaxed text-slate-700 dark:text-slate-300">
+                      {displayedTips}
+                    </p>
+                    {hasMoreTips && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllTips(!showAllTips)}
+                        className="min-h-[44px] text-[13px] font-semibold text-cyan-600 dark:text-cyan-400 hover:underline cursor-pointer"
+                      >
+                        {showAllTips ? 'Show less' : 'Show more'}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
-        )}
-      </div>
+
+          {/* 7. Bottom Secondary Button: Open in Google Maps */}
+          <a
+            href={googleMapsUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="w-full min-h-[48px] px-4 rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-[#111a2e] text-slate-900 dark:text-slate-100 font-semibold text-[15px] flex items-center justify-center gap-2 transition-colors"
+          >
+            <span>Open in Google Maps</span>
+            <ExternalLink className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+          </a>
+        </>
+      )}
     </section>
   );
 }
+

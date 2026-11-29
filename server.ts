@@ -5,7 +5,8 @@ import { createServer as createViteServer } from "vite";
 import { 
   analyzeRouteHandler, 
   addressLookupHandler, 
-  reverseGeocodeHandler 
+  reverseGeocodeHandler,
+  elevationHandler
 } from "./src/server/corridorService";
 
 dotenv.config();
@@ -27,6 +28,7 @@ app.get("/api/health", (_req, res) => {
 app.get("/api/address-lookup", addressLookupHandler);
 app.get("/api/reverse-geocode", reverseGeocodeHandler);
 app.post("/api/analyze-route", analyzeRouteHandler);
+app.post("/api/elevation", elevationHandler);
 
 // Setup Vite Dev server or Serve static files
 const startServer = async () => {

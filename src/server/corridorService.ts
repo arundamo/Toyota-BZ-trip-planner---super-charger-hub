@@ -271,15 +271,24 @@ export async function analyzeRouteHandler(req: any, res: any) {
   }
   body = body || {};
 
-  const { 
-    origin, 
-    destination, 
-    startingSoc, 
-    targetDestinationSoc, 
-    tripType, 
-    hasDestinationCharging, 
+  const {
+    origin,
+    destination,
+    originCoords: bodyOriginCoords,
+    destCoords: bodyDestCoords,
+    routeCoords,
+    startingSoc,
+    targetDestinationSoc,
+    tripType,
+    hasDestinationCharging,
     stopsPreference,
-    vehicleSpecs 
+    vehicleSpecs,
+    weatherAdjustment,
+    homeChargingActive,
+    distanceUnit,
+    filterPnC,
+    filterNacsOnly,
+    minPowerKw
   } = body;
 
   if (!origin || !destination) {
@@ -288,97 +297,152 @@ export async function analyzeRouteHandler(req: any, res: any) {
 
   const initialSocPercent = typeof startingSoc === 'number' ? startingSoc : 80;
   const desiredDestSoc = typeof targetDestinationSoc === 'number' ? targetDestinationSoc : 20;
-  const isTwoWay = tripType === 'two-way';
-  const preferenceDesc = stopsPreference === 'auto' || stopsPreference === undefined 
-    ? 'Auto (Calculate optimal minimal stops)' 
-    : stopsPreference === 0 
-      ? '0 Stops (Direct non-stop drive)' 
-      : `${stopsPreference} Stop(s) requested by user`;
+  const normalizedTripType = tripType === 'two-way' ? 'two-way' : 'one-way';
+  const normalizedUnit = distanceUnit === 'miles' ? 'miles' : 'km';
 
-  const vehicleDesc = vehicleSpecs ? 
-    `Toyota ${vehicleSpecs.model || 'bZ'} (${vehicleSpecs.trim || 'Standard'}) - ${vehicleSpecs.year || 2026}, Battery: ${vehicleSpecs.batteryCapacityKwh || 74.7} kWh, Peak DC: ${vehicleSpecs.maxChargeRateKw || 150} kW, EPA Rated Range: ${vehicleSpecs.estimatedRangeMiles || 314} miles, Drivetrain: ${vehicleSpecs.drivetrain || 'FWD'}, Port: ${vehicleSpecs.nacsNative ? 'Native NACS' : 'CCS1'}${vehicleSpecs.weatherCondition ? `, Weather: ${vehicleSpecs.weatherCondition}` : ''}${vehicleSpecs.cargoLoad ? `, Cargo: ${vehicleSpecs.cargoLoad}` : ''}`
-    : '2026 Toyota bZ (EPA range ~314 miles / ~505 km, 74.7 kWh battery, native NACS port, ISO 15118 Autocharge/Plug & Charge)';
+  // Resolve origin and destination coordinates from request, popular index, or Photon geocoder
+  const resolveCoordsServer = async (name: string, explicit?: any) => {
+    if (explicit && typeof explicit.lat === 'number' && typeof explicit.lng === 'number') {
+      return { lat: explicit.lat, lng: explicit.lng };
+    }
+    const lower = name.trim().toLowerCase();
+    const local = POPULAR_LOCATIONS_INDEX.find(
+      item =>
+        lower.includes(item.mainText.toLowerCase()) ||
+        item.displayName.toLowerCase().includes(lower)
+    );
+    if (local) return { lat: local.lat, lng: local.lng };
+
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 2000);
+      const photonUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent(name)}&limit=1&lang=en`;
+      const response = await fetch(photonUrl, {
+        signal: controller.signal,
+        headers: { 'User-Agent': 'Toyota-BZ-Charger-Finder/1.0' }
+      });
+      clearTimeout(timeoutId);
+      if (response.ok) {
+        const data = await response.json();
+        const coords = data?.features?.[0]?.geometry?.coordinates;
+        if (Array.isArray(coords) && coords.length >= 2) {
+          return { lat: coords[1], lng: coords[0] };
+        }
+      }
+    } catch {
+      // Quietly continue
+    }
+    return null;
+  };
+
+  let originCoords = await resolveCoordsServer(
+    origin,
+    bodyOriginCoords || (Array.isArray(routeCoords) ? routeCoords[0] : null)
+  );
+  let destCoords = await resolveCoordsServer(
+    destination,
+    bodyDestCoords || (Array.isArray(routeCoords) ? routeCoords[1] : null)
+  );
+
+  // Always source chargers from verified corridor database (never generate stations/stall counts with AI)
+  let verifiedStations = getFallbackStations(origin, destination, originCoords, destCoords);
+  if (originCoords && destCoords && verifiedStations.length > 0) {
+    verifiedStations = bridgeCorridorGaps(originCoords, destCoords, verifiedStations, 135);
+  }
+
+  const effectiveStationsForPlan = verifiedStations.filter(s => {
+    if (filterPnC && !s.plugAndCharge) return false;
+    if (filterNacsOnly && s.connectorType !== 'NACS') return false;
+    if (typeof minPowerKw === 'number' && s.speedKw < minPowerKw) return false;
+    return true;
+  });
+
+  const { DEFAULT_BZ_MODEL, DEFAULT_WEATHER_ADJUSTMENT, getWeatherAdjustmentDetails } = await import("../data/toyotaModels");
+  const { calculateRouteChargeTelemetry } = await import("../utils/routeCalculator");
+  const { detectCanadaUsBorderCrossings } = await import("../utils/borderUtils");
+  const { formatDistance } = await import("../utils/unitConverter");
+  const { buildFallbackChargingTips } = await import("../utils/chargingTips");
+
+  const activeSpecs = vehicleSpecs || DEFAULT_BZ_MODEL;
+  const activeWeather = weatherAdjustment || DEFAULT_WEATHER_ADJUSTMENT;
+  const weatherDetails = getWeatherAdjustmentDetails(activeWeather, activeSpecs.weatherCondition);
+
+  const routeSummary = calculateRouteChargeTelemetry(
+    initialSocPercent,
+    originCoords,
+    destCoords,
+    effectiveStationsForPlan,
+    activeSpecs,
+    desiredDestSoc,
+    normalizedTripType,
+    Boolean(hasDestinationCharging),
+    stopsPreference === undefined ? 'auto' : stopsPreference,
+    activeWeather,
+    Boolean(homeChargingActive)
+  );
+
+  const borderInfo = detectCanadaUsBorderCrossings(
+    origin,
+    destination,
+    originCoords,
+    destCoords,
+    normalizedTripType
+  );
+
+  const usableKwh = activeSpecs.usableCapacityKwh || activeSpecs.batteryCapacityKwh;
+  const totalDistanceText = formatDistance(routeSummary.totalDistanceMiles, normalizedUnit);
+  const finalArrivalSoc =
+    normalizedTripType === 'two-way'
+      ? (routeSummary.returnArrivalSoc ?? routeSummary.destinationArrivalSoc)
+      : routeSummary.destinationArrivalSoc;
+
+  const stopFacts =
+    routeSummary.stops.length === 0
+      ? 'Stops: 0 charging stops (direct drive).'
+      : routeSummary.stops
+          .map((s, idx) => {
+            const cappedKw = Math.min(s.station.speedKw, activeSpecs.maxChargeRateKw);
+            return `Stop ${idx + 1} (${s.legType || 'outbound'}): ${s.station.name} at ${formatDistance(s.distanceFromOriginMiles, normalizedUnit)}, arrive ${s.arrivalSoc}%, charge to ${s.targetDepartureSoc}% (${s.estimatedChargeMinutes} min, up to ${cappedKw} kW, ${s.station.plugAndCharge ? 'Plug and Charge' : 'Needs Tesla app'})`;
+          })
+          .join('\n');
 
   const client = getGeminiClient();
-
-  let gResponseText = "";
-  let generatedStations: any[] = [];
   let explanation = "";
-  let originCoords: any = null;
-  let destCoords: any = null;
   let aiSource: 'gemini' | 'corridor-fallback' = 'corridor-fallback';
 
   if (client) {
     try {
       const prompt = `
-        The user is planning an EV driving trip: ${isTwoWay ? 'TWO-WAY ROUND TRIP' : 'ONE-WAY TRIP'} between "${origin}" and "${destination}".
-        Trip Type: ${isTwoWay ? `Round Trip (${origin} ➔ ${destination} ➔ ${origin})` : `One Way (${origin} ➔ ${destination})`}.
-        ${isTwoWay ? `Destination charging at ${destination}: ${hasDestinationCharging ? 'YES (Level 2/AC charging available at destination)' : 'NO (vehicle relies exclusively on DC Fast / Supercharging along corridor)'}.` : ''}
-        Vehicle Specifications: ${vehicleDesc}.
-        Starting State of Charge (SoC): ${initialSocPercent}%.
-        Target Minimum Arrival SoC Goal: ${desiredDestSoc}%.
-        User Charging Stops Preference: ${preferenceDesc}.
-        
-        Instructions:
-        1. Identify accurate real coordinates (lat, lng) for the origin ("${origin}") and destination ("${destination}").
-        2. Identify 3 to 6 actual Tesla Supercharger locations along or near the driving route corridor in geographic order from origin to destination.
-        3. In routeExplanation, provide a clear, concise technical overview:
-           - Clearly state whether this is a ${isTwoWay ? 'Round Trip (Two-Way)' : 'One-Way'} journey and note the user stop preference (${preferenceDesc}).
-           - Mention the specific Toyota model and its battery capacity/range characteristics.
-           - Assess if starting at ${initialSocPercent}% SoC provides plenty of range to complete the trip directly or if intermediate NACS charging stops are recommended.
-           - Detail battery preconditioning, NACS plug-in workflow (ISO 15118 Autocharge without apps/RFID), and battery preservation strategies.
-      `;
+Computed trip facts (AUTHORITATIVE — DO NOT RECALCULATE OR CHANGE ANY NUMBER):
+- Vehicle: Toyota ${activeSpecs.model} (${activeSpecs.trim}), battery ${activeSpecs.batteryCapacityKwh} kWh total / ${usableKwh} kWh usable, peak ${activeSpecs.maxChargeRateKw} kW DC
+- Trip: ${normalizedTripType === 'two-way' ? `Round trip (${origin} -> ${destination} -> ${origin})` : `One-way (${origin} -> ${destination})`}
+- Total distance: ${totalDistanceText}
+- Starting battery: ${routeSummary.startingSoc}%
+${normalizedTripType === 'two-way' ? `- Turnaround arrival at ${destination}: ${routeSummary.destinationArrivalSoc}%\n` : ''}- Final arrival battery: ${finalArrivalSoc}% (goal ${routeSummary.targetDestinationSoc}%)
+- Charging stops count: ${routeSummary.stops.length}
+- Total charging time: ${routeSummary.totalChargeMinutes} min
+${stopFacts}
+- Weather adjustment: ${weatherDetails.isActive ? `Active (+${weatherDetails.consumptionIncreasePercent}% consumption)` : 'Off (0%)'}
+- Canada-US border crossings: ${borderInfo.crossingCount} (${borderInfo.totalBorderMinutes} min total border allowance, varies)
+
+Task:
+Write at most 3 short, practical charging and driving tips for this trip (for example: preconditioning before the stop, border tip if crossing border, cold-weather tip if winter adjustment is active).
+Strict rules:
+1. Use ONLY the exact computed numbers above whenever mentioning kWh, distance, SoC percentages, or charge minutes. NEVER recalculate, estimate different numbers, or invent stall counts.
+2. Maximum 3 short sentences, plain text only (no bullets, no markdown, no headings).
+`;
 
       const responseSchema = {
         type: Type.OBJECT,
         properties: {
-          originCoords: {
-            type: Type.OBJECT,
-            properties: {
-              lat: { type: Type.NUMBER, description: "Exact latitude of origin location" },
-              lng: { type: Type.NUMBER, description: "Exact longitude of origin location" }
-            },
-            required: ["lat", "lng"]
-          },
-          destCoords: {
-            type: Type.OBJECT,
-            properties: {
-              lat: { type: Type.NUMBER, description: "Exact latitude of destination location" },
-              lng: { type: Type.NUMBER, description: "Exact longitude of destination location" }
-            },
-            required: ["lat", "lng"]
-          },
           routeExplanation: {
             type: Type.STRING,
-            description: "Expert routing and Tesla charging explanation for the Toyota bZ 2026 NACS model."
-          },
-          stationList: {
-            type: Type.ARRAY,
-            description: "List of compatible Tesla Superchargers along or near the route corridor.",
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                name: { type: Type.STRING, description: "Official Tesla Supercharger Station Name" },
-                address: { type: Type.STRING },
-                lat: { type: Type.NUMBER, description: "Latitude of station" },
-                lng: { type: Type.NUMBER, description: "Longitude of station" },
-                speedKw: { type: Type.NUMBER, description: "Charging rate (e.g., 250, 350)" },
-                chargerType: { type: Type.STRING, description: "Must be either 'V3 Supercharger' or 'V4 Supercharger'" },
-                plugAndCharge: { type: Type.BOOLEAN, description: "True if station supports Plug & Charge with Toyota integration" },
-                connectorType: { type: Type.STRING, description: "Must be 'NACS' or 'CCS (Magic Dock)'" },
-                totalStalls: { type: Type.INTEGER },
-                availableStalls: { type: Type.INTEGER },
-                detourTimeMinutes: { type: Type.INTEGER, description: "Detour time in minutes from the highway" },
-                costPerKwh: { type: Type.NUMBER, description: "Price in USD/CAD per kWh" }
-              },
-              required: ["name", "address", "lat", "lng", "speedKw", "chargerType", "plugAndCharge", "connectorType", "totalStalls", "availableStalls", "detourTimeMinutes", "costPerKwh"]
-            }
+            description: "Up to 3 short, practical EV charging sentences using ONLY the exact provided numbers."
           }
         },
-        required: ["originCoords", "destCoords", "routeExplanation", "stationList"]
+        required: ["routeExplanation"]
       };
 
-      // Transient error detector for high-demand spikes (503 UNAVAILABLE, 429 RATE_LIMIT, timeouts)
       const isTransientError = (err: any) => {
         const msg = String(err?.message || err || '');
         const code = err?.status || err?.code || err?.error?.code;
@@ -398,12 +462,11 @@ export async function analyzeRouteHandler(req: any, res: any) {
         );
       };
 
-      // Cascade across compatible models: primary flash, lightweight flash-lite, then flash-latest
-      const modelsToTry = ["gemini-3.8-flash", "gemini-3.1-flash-lite", "gemini-flash-latest"];
+      const modelsToTry = ["gemini-4-hydrogen", "gemini-3.1-flash-lite", "gemini-flash-latest"];
 
       for (const modelName of modelsToTry) {
         let attempts = 0;
-        const maxAttempts = 2; // Up to 1 retry for transient spikes
+        const maxAttempts = 2;
         let succeeded = false;
 
         while (attempts < maxAttempts) {
@@ -415,105 +478,177 @@ export async function analyzeRouteHandler(req: any, res: any) {
               config: {
                 responseMimeType: "application/json",
                 responseSchema,
-                systemInstruction: "You are an EV charging routing assistant specializing in Tesla Supercharger integrations, the North American Charging Standard (NACS), and Toyota EV systems. Provide highly accurate charging coordinates and technical parameters."
+                systemInstruction: "You give brief, practical EV road-trip charging tips. Never alter or recalculate any numbers provided by the planner, and never output more than 3 short sentences."
               }
             });
 
-            gResponseText = result.text || "";
-            if (gResponseText) {
-              succeeded = true;
-              break;
+            const text = result.text || "";
+            if (text) {
+              const parsed = JSON.parse(text);
+              if (parsed.routeExplanation && typeof parsed.routeExplanation === 'string') {
+                explanation = parsed.routeExplanation.trim();
+                aiSource = 'gemini';
+                succeeded = true;
+                break;
+              }
             }
           } catch (err: any) {
             const transient = isTransientError(err);
             if (transient && attempts < maxAttempts) {
-              // Wait briefly before retrying transient spike
               await new Promise((r) => setTimeout(r, 700));
               continue;
             }
-            // Handled cleanly without logging unhandled error traces that trip monitor alerts
             break;
           }
         }
 
-        if (succeeded && gResponseText) {
+        if (succeeded && explanation) {
           break;
         }
       }
-
-      if (gResponseText) {
-        try {
-          const parsed = JSON.parse(gResponseText);
-          explanation = parsed.routeExplanation;
-          originCoords = parsed.originCoords;
-          destCoords = parsed.destCoords;
-          
-          generatedStations = (parsed.stationList || []).map((item: any, index: number) => ({
-            id: `gemini-ts-${index}-${Date.now()}`,
-            name: item.name,
-            address: item.address,
-            position: { lat: item.lat, lng: item.lng },
-            speedKw: item.speedKw || 250,
-            chargerType: (item.chargerType === "V4 Supercharger" ? "V4 Supercharger" : "V3 Supercharger"),
-            plugAndCharge: item.plugAndCharge !== false,
-            connectorType: (item.connectorType === "CCS (Magic Dock)" ? "CCS (Magic Dock)" : "NACS"),
-            totalStalls: item.totalStalls || 12,
-            availableStalls: item.availableStalls || 8,
-            detourTimeMinutes: item.detourTimeMinutes || 3,
-            costPerKwh: item.costPerKwh || 0.39,
-            status: (item.availableStalls > 2 ? "operational" : item.availableStalls > 0 ? "busy" : "maintenance")
-          }));
-
-          aiSource = 'gemini';
-        } catch {
-          // Gracefully fall back to corridor database if parsing failed
-        }
-      }
     } catch {
-      // Gracefully fall back to corridor database
+      // Gracefully fall back to deterministic tips
     }
   }
 
-  // Graceful fallback if Gemini did not produce stations
-  if (generatedStations.length === 0) {
-    const rawKey = process.env.GEMINI_API_KEY || "";
-    const hasKey = Boolean(rawKey && rawKey !== "MY_GEMINI_API_KEY");
-
-    if (!hasKey) {
-      explanation = `Trip analysis for your ${isTwoWay ? 'round trip' : 'one-way trip'} between ${origin} and ${destination} using verified Tesla Superchargers. Starting at ${initialSocPercent}% SoC provides solid range for your Toyota bZ with ISO 15118 Autocharge at all NACS Superchargers.`;
-    } else {
-      explanation = `Trip pre-planned for your ${isTwoWay ? 'round trip' : 'one-way journey'} between ${origin} and ${destination}. Starting at ${initialSocPercent}% SoC provides real-world range for your Toyota bZ. On this corridor, Tesla V3/V4 Superchargers open to non-Tesla EVs support direct ISO 15118 Autocharge/Plug & Charge without requiring external smartphone apps.`;
-    }
-
-    generatedStations = getFallbackStations(origin, destination, originCoords, destCoords);
-  }
-
-  // Pre-resolve coordinates from popular index if still null
-  if (!originCoords && origin) {
-    const p1 = POPULAR_LOCATIONS_INDEX.find(item => 
-      origin.toLowerCase().includes(item.mainText.toLowerCase()) || 
-      item.displayName.toLowerCase().includes(origin.toLowerCase())
-    );
-    if (p1) originCoords = { lat: p1.lat, lng: p1.lng };
-  }
-  if (!destCoords && destination) {
-    const p2 = POPULAR_LOCATIONS_INDEX.find(item => 
-      destination.toLowerCase().includes(item.mainText.toLowerCase()) || 
-      item.displayName.toLowerCase().includes(destination.toLowerCase())
-    );
-    if (p2) destCoords = { lat: p2.lat, lng: p2.lng };
-  }
-
-  // Ensure continuous charging along long routes (no gaps > 135 miles)
-  if (originCoords && destCoords && generatedStations.length > 0) {
-    generatedStations = bridgeCorridorGaps(originCoords, destCoords, generatedStations, 135);
+  if (!explanation) {
+    explanation = buildFallbackChargingTips({
+      origin,
+      destination,
+      routeSummary,
+      specs: activeSpecs,
+      distanceUnit: normalizedUnit,
+      borderInfo,
+      weatherAdjustment: activeWeather
+    });
   }
 
   return res.status(200).json({
     explanation,
     originCoords: originCoords || null,
     destCoords: destCoords || null,
-    stations: generatedStations,
+    stations: verifiedStations,
     source: aiSource
+  });
+}
+
+// Handler for real route elevation lookup (Google Maps Elevation API if key configured, else Open-Meteo)
+export async function elevationHandler(req: any, res: any) {
+  setCorsHeaders(res);
+  if (req.method === 'OPTIONS') {
+    return res.status(200).end();
+  }
+
+  if (req.method !== 'POST') {
+    return res.status(405).json({ error: 'Method not allowed. Use POST.' });
+  }
+
+  let body: any = req.body;
+  if (typeof body === 'string') {
+    try {
+      body = JSON.parse(body);
+    } catch {
+      body = {};
+    }
+  }
+  body = body || {};
+
+  const rawPoints = body.points;
+  if (!Array.isArray(rawPoints) || rawPoints.length === 0 || rawPoints.length > 500) {
+    return res.status(400).json({ error: 'Between 1 and 500 coordinate points are required.' });
+  }
+
+  const points: Array<{ lat: number; lng: number }> = [];
+  for (const pt of rawPoints) {
+    const lat = Number(pt?.lat);
+    const lng = Number(pt?.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      return res.status(400).json({ error: 'Invalid coordinate point.' });
+    }
+    points.push({ lat, lng });
+  }
+
+  const rawMapsKey = (process.env.GOOGLE_MAPS_API_KEY || '').trim().replace(/^["']|["']$/g, '');
+  const hasMapsKey = Boolean(rawMapsKey && rawMapsKey !== 'MY_GOOGLE_MAPS_API_KEY');
+  const BATCH_SIZE = 100;
+
+  const fetchBatchWithGoogle = async (batch: Array<{ lat: number; lng: number }>): Promise<number[] | null> => {
+    if (!hasMapsKey) return null;
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 5000);
+      const locations = batch.map(p => `${p.lat.toFixed(5)},${p.lng.toFixed(5)}`).join('|');
+      const url = `https://maps.googleapis.com/maps/api/elevation/json?locations=${encodeURIComponent(locations)}&key=${encodeURIComponent(rawMapsKey)}`;
+      const response = await fetch(url, { signal: controller.signal });
+      clearTimeout(timeoutId);
+      if (!response.ok) return null;
+      const data = await response.json();
+      if (data?.status !== 'OK' || !Array.isArray(data?.results) || data.results.length !== batch.length) {
+        return null;
+      }
+      const elevations = data.results.map((r: any) => Number(r?.elevation));
+      if (elevations.some((v: number) => !Number.isFinite(v))) return null;
+      return elevations;
+    } catch {
+      return null;
+    }
+  };
+
+  const fetchBatchWithOpenMeteo = async (batch: Array<{ lat: number; lng: number }>): Promise<number[] | null> => {
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 6000);
+      const latitudes = batch.map(p => p.lat.toFixed(5)).join(',');
+      const longitudes = batch.map(p => p.lng.toFixed(5)).join(',');
+      const url = `https://api.open-meteo.com/v1/elevation?latitude=${latitudes}&longitude=${longitudes}`;
+      const response = await fetch(url, {
+        signal: controller.signal,
+        headers: { 'User-Agent': 'bZ-planner/1.0' }
+      });
+      clearTimeout(timeoutId);
+      if (!response.ok) return null;
+      const data = await response.json();
+      if (!Array.isArray(data?.elevation) || data.elevation.length !== batch.length) {
+        return null;
+      }
+      const elevations = data.elevation.map((v: any) => Number(v));
+      if (elevations.some((v: number) => !Number.isFinite(v))) return null;
+      return elevations;
+    } catch {
+      return null;
+    }
+  };
+
+  const allElevations: number[] = [];
+  let source: 'google-maps' | 'open-meteo' = 'open-meteo';
+
+  for (let i = 0; i < points.length; i += BATCH_SIZE) {
+    const batch = points.slice(i, i + BATCH_SIZE);
+    let batchElevations: number[] | null = null;
+
+    if (hasMapsKey) {
+      batchElevations = await fetchBatchWithGoogle(batch);
+      if (batchElevations) {
+        source = 'google-maps';
+      }
+    }
+
+    if (!batchElevations) {
+      batchElevations = await fetchBatchWithOpenMeteo(batch);
+      if (batchElevations) {
+        source = 'open-meteo';
+      }
+    }
+
+    if (!batchElevations) {
+      return res.status(502).json({ error: 'Elevation unavailable' });
+    }
+
+    allElevations.push(...batchElevations);
+  }
+
+  return res.status(200).json({
+    elevations: allElevations,
+    source
   });
 }

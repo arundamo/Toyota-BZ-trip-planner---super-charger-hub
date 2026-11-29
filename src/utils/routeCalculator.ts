@@ -1,57 +1,69 @@
-import { ChargingStation, LatLng, VehicleSpecs } from '../types';
-import { getEffectiveVehicleRange } from '../data/toyotaModels';
-import { bridgeCorridorGaps } from '../data/fallbackCorridors';
+import { ChargingStation, LatLng, VehicleSpecs, WeatherAdjustmentConfig } from '../types';
+import { getEffectiveVehicleRange, getWeatherAdjustmentDetails } from '../data/toyotaModels';
 
 export type TripType = 'one-way' | 'two-way';
 export type StopsPreference = 'auto' | number;
 
+const MIN_POINT_SOC = 10;
+const PREFERRED_ARRIVAL_SOC = 20;
+const FAST_CHARGE_CAP_SOC = 80;
+const MAX_CHARGE_CAP_SOC = 95;
+const NEAR_DEST_MILES = 10; // ~16 km around turnaround/destination
+
 export interface CalculatedStationStop {
   station: ChargingStation;
   stopIndex: number;
-  legType?: 'outbound' | 'return'; // Distinguishes outbound vs return leg in round trips
-  distanceFromPrevMiles: number; // Distance in miles from previous point
-  distanceFromOriginMiles: number; // Cumulative distance from trip start
-  arrivalSoc: number; // State of Charge % when arriving at this station
-  targetDepartureSoc: number; // State of Charge % needed before leaving to next stop
-  chargeNeededPercent: number; // % SoC needed to charge at this station
-  estimatedChargeMinutes: number; // Charging time in minutes
-  arrivalWarning: boolean; // Arrival SoC is < 15%
-  arrivalCritical: boolean; // Arrival SoC is < 0%
-  stopReason?: string; // e.g. "Needed for destination target charge (85%)"
+  legType?: 'outbound' | 'return';
+  distanceFromPrevMiles: number;
+  distanceFromOriginMiles: number;
+  arrivalSoc: number;
+  targetDepartureSoc: number;
+  chargeNeededPercent: number;
+  estimatedChargeMinutes: number;
+  arrivalWarning: boolean;
+  arrivalCritical: boolean;
+  above80Note?: string;
+  stopReason?: string;
 }
 
 export interface RouteChargeSummary {
   startingSoc: number;
   targetDestinationSoc: number;
   destinationArrivalSoc: number;
-  returnArrivalSoc?: number; // Final arrival SoC at origin for 2-way trips
+  returnArrivalSoc?: number;
   totalDistanceMiles: number;
   totalChargeMinutes: number;
   stops: CalculatedStationStop[];
   outboundStops: CalculatedStationStop[];
   returnStops: CalculatedStationStop[];
   hasLowSocWarning: boolean;
+  cannotCompleteSafely: boolean;
+  lowestPointSoc: number;
   criticalStopIndex: number | null;
   recommendedMinStartingSoc: number;
-  isDirectRoute: boolean; // True when NO charging stops are planned for the trip
+  isDirectRoute: boolean;
   directDistanceMiles: number;
   directSocUsed: number;
   directArrivalSoc: number;
   tripType: TripType;
-  turnaroundDestinationSoc?: number; // SoC when arriving at turnaround city before return leg
-  hasDestinationCharging?: boolean; // Destination charging available at turnaround point
-  destinationChargeAddedSoc?: number; // SoC charged at turnaround point
-  stopsPreference: StopsPreference; // User-selected stops preference
+  turnaroundDestinationSoc?: number;
+  hasDestinationCharging?: boolean;
+  destinationChargeAddedSoc?: number;
+  stopsPreference: StopsPreference;
   plannedStopCount: number;
   stopsPreferenceNote?: string;
   effectiveRangeMiles: number;
   consumptionPenaltyPercent: number;
   rangeAdjustmentExplanation: string;
+  homeChargingActive?: boolean;
+  droppedNearHomeStopForGoal?: boolean;
+  droppedNearDestStopForGoal?: boolean;
 }
 
 // Haversine formula for distance in miles between coordinates
 export function getDistanceMiles(p1: LatLng, p2: LatLng): number {
-  const R = 3958.8; // Earth's radius in miles
+  if (p1.lat === p2.lat && p1.lng === p2.lng) return 0;
+  const R = 3958.8;
   const dLat = (p2.lat - p1.lat) * Math.PI / 180;
   const dLng = (p2.lng - p1.lng) * Math.PI / 180;
   const a =
@@ -59,12 +71,56 @@ export function getDistanceMiles(p1: LatLng, p2: LatLng): number {
     Math.cos(p1.lat * Math.PI / 180) * Math.cos(p2.lat * Math.PI / 180) *
     Math.sin(dLng / 2) * Math.sin(dLng / 2);
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  
-  // Apply a 1.25 multiplier to estimate actual road distance from straight-line distance
-  return Math.max(5, Math.round(R * c * 1.25));
+
+  return Math.max(1, Math.round(R * c * 1.25));
 }
 
-// Helper to filter and order stations along a directed highway corridor
+/**
+ * Estimates DC fast-charging duration using the Toyota bZ / bZ4X tapered charging curve.
+ */
+export function calculateBzChargeMinutes(
+  startSoc: number,
+  endSoc: number,
+  stationSpeedKw: number,
+  specs: VehicleSpecs,
+  weatherAdjustment?: WeatherAdjustmentConfig
+): number {
+  const from = Math.max(0, Math.min(100, startSoc));
+  const to = Math.max(0, Math.min(100, endSoc));
+  if (to <= from) return 0;
+
+  const usableKwh = specs.usableCapacityKwh || specs.batteryCapacityKwh || 71.4;
+  const peakKw = Math.max(25, Math.min(stationSpeedKw || 150, specs.maxChargeRateKw || 150));
+
+  const bands: { min: number; max: number; factor: number }[] = [
+    { min: 0, max: 50, factor: 0.92 },
+    { min: 50, max: 70, factor: 0.70 },
+    { min: 70, max: 80, factor: 0.48 },
+    { min: 80, max: 90, factor: 0.28 },
+    { min: 90, max: 100, factor: 0.15 }
+  ];
+
+  let totalHours = 0;
+  for (const band of bands) {
+    const overlapStart = Math.max(from, band.min);
+    const overlapEnd = Math.min(to, band.max);
+    if (overlapEnd > overlapStart) {
+      const kwhInBand = ((overlapEnd - overlapStart) / 100) * usableKwh;
+      const avgKw = peakKw * band.factor;
+      totalHours += kwhInBand / avgKw;
+    }
+  }
+
+  const weatherDetails = getWeatherAdjustmentDetails(weatherAdjustment, specs.weatherCondition);
+  const coldWeatherMultiplier = weatherDetails.isActive ? 1.15 : 1;
+
+  return Math.max(1, Math.round(totalHours * 60 * coldWeatherMultiplier));
+}
+
+/**
+ * Filters and orders stations along a directed highway corridor,
+ * including chargers within ~15 km (~10 miles) of the destination/turnaround.
+ */
 export function filterStationsAlongCorridor(
   from: LatLng,
   to: LatLng,
@@ -79,7 +135,6 @@ export function filterStationsAlongCorridor(
   if (lenSq === 0) return [];
 
   const totalDist = getDistanceMiles(from, to);
-  // For long trips (> 300 miles), highway corridors like I-55/I-40 deviate up to 75-120 miles from the direct line
   const effectiveMaxCrossTrack = maxCrossTrackMiles ?? Math.min(125, Math.max(50, Math.round(totalDist * 0.085)));
 
   const candidates = stationList.map(station => {
@@ -87,51 +142,62 @@ export function filterStationsAlongCorridor(
     const sy = station.position.lat - from.lat;
     const proj = (sx * dx + sy * dy) / lenSq;
 
-    // Nearest point on line AB segment
     const clampedProj = Math.max(0, Math.min(1, proj));
     const closestPoint: LatLng = {
       lat: from.lat + clampedProj * dy,
       lng: from.lng + clampedProj * dx
     };
     const crossTrackMiles = getDistanceMiles(station.position, closestPoint);
+    const distFromOrigin = getDistanceMiles(from, station.position);
+    const distToDest = getDistanceMiles(station.position, to);
 
     return {
       station,
       proj,
-      crossTrackMiles
+      crossTrackMiles,
+      distFromOrigin,
+      distToDest
     };
   });
 
-  // Filter stations strictly along the travel direction:
-  // Must be between 2% and 98% along the travel vector
-  // (rejects stations behind the starting point or past the destination)
-  const forwardStations = candidates.filter(c => c.proj >= 0.02 && c.proj <= 0.98);
+  // Include stations along the travel vector (0.02..0.98) OR near the destination/turnaround (<= 10 mi / ~16 km)
+  const forwardOrNearDest = candidates.filter(c => {
+    const inCorridor = c.proj >= 0.02 && c.proj <= 0.98 && c.crossTrackMiles <= effectiveMaxCrossTrack;
+    const nearTurnaround =
+      c.distToDest <= NEAR_DEST_MILES &&
+      c.distToDest >= 1 &&
+      c.distFromOrigin >= Math.min(6, Math.floor(totalDist * 0.25)) &&
+      c.proj >= 0.02;
+    return inCorridor || nearTurnaround;
+  });
 
-  // Filter by corridor width (cross-track distance)
-  let corridorMatches = forwardStations.filter(c => c.crossTrackMiles <= effectiveMaxCrossTrack);
+  let corridorMatches = forwardOrNearDest;
 
-  // If strict radius is too narrow for sparser rural routes, relax up to 130 miles
-  if (corridorMatches.length === 0 && forwardStations.length > 0) {
-    corridorMatches = forwardStations.filter(c => c.crossTrackMiles <= Math.min(130, effectiveMaxCrossTrack + 40));
+  if (corridorMatches.length === 0) {
+    corridorMatches = candidates.filter(
+      c => c.proj >= 0.02 && c.proj <= 0.98 && c.crossTrackMiles <= Math.min(130, effectiveMaxCrossTrack + 40)
+    );
   }
 
-  // Sort strictly along travel direction (ascending projection)
   corridorMatches.sort((a, b) => a.proj - b.proj);
 
-  const matchedStations = corridorMatches.map(c => c.station);
-
-  // Bridge any charging gaps greater than 135 miles
-  return bridgeCorridorGaps(from, to, matchedStations, 135);
+  const seen = new Set<string>();
+  const deduped: ChargingStation[] = [];
+  for (const c of corridorMatches) {
+    if (!seen.has(c.station.id)) {
+      seen.add(c.station.id);
+      deduped.push(c.station);
+    }
+  }
+  return deduped;
 }
 
-// Helper to order stations along a directed vector
 export function sortStationsAlongVector(from: LatLng, to: LatLng, stationList: ChargingStation[]): ChargingStation[] {
   const corridorFiltered = filterStationsAlongCorridor(from, to, stationList);
   if (corridorFiltered.length > 0) {
     return corridorFiltered;
   }
 
-  // Fallback if corridor filtering yields no stations
   const dx = to.lng - from.lng;
   const dy = to.lat - from.lat;
   const lenSq = dx * dx + dy * dy;
@@ -145,9 +211,6 @@ export function sortStationsAlongVector(from: LatLng, to: LatLng, stationList: C
   });
 }
 
-/**
- * Selects K evenly spaced stations from an ordered station array.
- */
 function pickEvenlySpacedStations(stations: ChargingStation[], count: number): ChargingStation[] {
   if (count <= 0 || stations.length === 0) return [];
   if (count >= stations.length) return [...stations];
@@ -193,11 +256,73 @@ function pickEvenlySpacedStations(stations: ChargingStation[], count: number): C
 }
 
 /**
- * Selects optimal charging stops along the filtered corridor stations.
- * Ensures:
- * 1. Stops are reachable with safe battery buffer (>= 12-15%).
- * 2. Charge amounts are calculated so the vehicle safely reaches the next stop or destination.
- * 3. Never produces negative arrival SoC when chargers exist along the route.
+ * Picks a single best reachable station along the corridor to top up to targetDestSoc (+5% buffer),
+ * preferring stations that keep charge-to <= 80% while keeping arrival >= 20%.
+ */
+function pickMinimalDetourTopUpStation(
+  origin: LatLng,
+  destination: LatLng,
+  corridorStations: ChargingStation[],
+  startingSoc: number,
+  targetDestSoc: number,
+  socPerMile: number,
+  allowAbove80: boolean = true
+): ChargingStation | null {
+  if (corridorStations.length === 0) return null;
+
+  const candidates = corridorStations
+    .map(station => {
+      const distFromOrigin = Math.max(1, getDistanceMiles(origin, station.position));
+      const distToDest = Math.max(1, getDistanceMiles(station.position, destination));
+      const arrivalSoc = startingSoc - distFromOrigin * socPerMile;
+      const neededChargeTo = Math.ceil(distToDest * socPerMile + targetDestSoc + 5);
+      const canFinishAt80 = (FAST_CHARGE_CAP_SOC - distToDest * socPerMile) >= targetDestSoc;
+      const canFinishAtMax = (MAX_CHARGE_CAP_SOC - distToDest * socPerMile) >= targetDestSoc;
+      const arrivalAtLeast20 = arrivalSoc >= PREFERRED_ARRIVAL_SOC;
+      const tier =
+        arrivalAtLeast20 && canFinishAt80
+          ? 0
+          : arrivalAtLeast20
+            ? 1
+            : canFinishAt80
+              ? 2
+              : 3;
+      return {
+        station,
+        distFromOrigin,
+        distToDest,
+        totalDist: distFromOrigin + distToDest,
+        arrivalSoc,
+        neededChargeTo,
+        canFinishAt80,
+        canFinishAtMax,
+        tier
+      };
+    })
+    .filter(c => {
+      if (c.arrivalSoc < MIN_POINT_SOC) return false;
+      if (c.neededChargeTo <= Math.round(c.arrivalSoc)) return false;
+      return allowAbove80 ? c.canFinishAtMax : c.canFinishAt80;
+    });
+
+  if (candidates.length === 0) return null;
+
+  // Tiebreaker: prefer keeping charge-to <= 80% AND arrival >= 20%, then minimal detour,
+  // then lower charge-to target (later valid charger along corridor)
+  candidates.sort((a, b) => {
+    if (a.tier !== b.tier) return a.tier - b.tier;
+    const distDiff = a.totalDist - b.totalDist;
+    if (Math.abs(distDiff) > 5) return distDiff;
+    if (a.neededChargeTo !== b.neededChargeTo) return a.neededChargeTo - b.neededChargeTo;
+    return a.arrivalSoc - b.arrivalSoc;
+  });
+
+  return candidates[0].station;
+}
+
+/**
+ * Selects optimal charging stops along the corridor stations while strictly enforcing
+ * the 10% SoC floor at every point and preferring <= 80% charge targets with >= 20% arrivals.
  */
 function selectOptimalCorridorStops(
   origin: LatLng,
@@ -209,195 +334,387 @@ function selectOptimalCorridorStops(
   stopsPreference: StopsPreference
 ): { activeStations: ChargingStation[]; preferenceNote: string } {
   const oneWayDistanceMiles = getDistanceMiles(origin, destination);
-  const totalTripSocUsed = Math.round(oneWayDistanceMiles * socPerMile);
-  const directArrivalSoc = Math.round(startingSoc - totalTripSocUsed);
+  const directArrivalSoc = Math.round(startingSoc - oneWayDistanceMiles * socPerMile);
 
-  if (stopsPreference === 0) {
-    const isDirectSafe = directArrivalSoc >= targetDestSoc && directArrivalSoc >= 15;
+  if (stopsPreference === 0 || corridorStations.length === 0) {
     return {
       activeStations: [],
-      preferenceNote: isDirectSafe 
-        ? 'User selected 0 stops (Direct drive)' 
-        : 'User selected 0 stops (Direct drive) — Additional charging needed to meet destination SoC goal'
+      preferenceNote: directArrivalSoc >= targetDestSoc && directArrivalSoc >= MIN_POINT_SOC
+        ? 'Direct route optimal (no charging stops needed)'
+        : 'No usable chargers matched along corridor'
     };
   }
 
-  if (corridorStations.length === 0) {
-    const isDirectSafe = directArrivalSoc >= targetDestSoc && directArrivalSoc >= 15;
-    return {
-      activeStations: [],
-      preferenceNote: isDirectSafe 
-        ? 'Auto: Direct route optimal (destination safely reachable without charging)' 
-        : 'Charging required along corridor (no intermediate stations matched)'
-    };
-  }
-
-  // If user selected an exact number of stops:
   if (typeof stopsPreference === 'number' && stopsPreference > 0) {
     const k = Math.min(corridorStations.length, stopsPreference);
     const chosen = pickEvenlySpacedStations(corridorStations, k);
     return {
       activeStations: chosen,
-      preferenceNote: `User selected ${chosen.length} stop${chosen.length !== 1 ? 's' : ''}`
+      preferenceNote: `${chosen.length} stop${chosen.length !== 1 ? 's' : ''} selected`
     };
   }
 
-  // 'auto' mode:
-  // Can we make the entire trip directly with arrival SoC >= targetDestSoc and >= 15%?
-  if (directArrivalSoc >= targetDestSoc && directArrivalSoc >= 15) {
+  // 1. Direct check
+  if (directArrivalSoc >= targetDestSoc && directArrivalSoc >= MIN_POINT_SOC) {
     return {
       activeStations: [],
-      preferenceNote: 'Auto: Direct route optimal (no charging stops required)'
+      preferenceNote: 'Auto: Direct route optimal (no charging stops needed)'
     };
   }
 
-  // If trip is directly reachable with safe battery (>15%) but needs a top-up to meet destination target SoC:
-  if (directArrivalSoc >= 15 && targetDestSoc > directArrivalSoc) {
-    const midStop = pickEvenlySpacedStations(corridorStations, 1);
+  // 2. Single-stop check: prefer <= 80% charge-to while keeping arrival >= 20%
+  const oneStop = pickMinimalDetourTopUpStation(
+    origin,
+    destination,
+    corridorStations,
+    startingSoc,
+    targetDestSoc,
+    socPerMile,
+    true
+  );
+  if (oneStop) {
     return {
-      activeStations: midStop,
-      preferenceNote: 'Auto: 1 optimal stop selected to reach destination target SoC'
+      activeStations: [oneStop],
+      preferenceNote: 'Auto: 1 optimal stop selected'
     };
   }
 
-  // Route planning simulation with battery reachability:
+  // 3. Multi-stop battery reachability simulation (capped at 80% unless > 80% is truly required)
   const selected: ChargingStation[] = [];
   let currentPos = origin;
   let currentSoc = startingSoc;
   let remainingStations = [...corridorStations];
 
-  // Scale maximum allowed stops proportionally to the trip distance (up to 24 stops for transcontinental trips)
-  const MAX_STOPS = Math.max(8, Math.min(24, Math.ceil(oneWayDistanceMiles / 90)));
+  const MAX_STOPS = Math.max(8, Math.min(24, Math.ceil(oneWayDistanceMiles / 80)));
   while (selected.length < MAX_STOPS) {
     const distToDest = getDistanceMiles(currentPos, destination);
     const socToDest = distToDest * socPerMile;
 
-    // Can we reach the destination safely from currentPos with currentSoc?
-    if (currentSoc - socToDest >= targetDestSoc && currentSoc - socToDest >= 12) {
+    if (currentSoc - socToDest >= targetDestSoc && currentSoc - socToDest >= MIN_POINT_SOC) {
       break;
     }
 
-    // Candidate stations ahead of current position
+    const minFromCurrent = Math.min(8, Math.max(1, Math.floor(distToDest * 0.1)));
     const stationsAhead = remainingStations.filter(s => {
       const dFromCurrent = getDistanceMiles(currentPos, s.position);
       const dToDest = getDistanceMiles(s.position, destination);
-      return dFromCurrent >= 10 && dToDest < distToDest - 8;
+      return dFromCurrent >= minFromCurrent && dToDest >= 1 && dToDest < distToDest;
     });
 
     if (stationsAhead.length === 0) {
       break;
     }
 
-    // Evaluate reachability: station is reachable if arrival SoC >= 10%
-    const reachable = stationsAhead.map(s => {
-      const dist = getDistanceMiles(currentPos, s.position);
-      const arrival = currentSoc - (dist * socPerMile);
-      return { station: s, dist, arrival };
-    }).filter(item => item.arrival >= 10);
+    const reachable = stationsAhead
+      .map(s => {
+        const dist = getDistanceMiles(currentPos, s.position);
+        const dToDest = getDistanceMiles(s.position, destination);
+        const arrival = currentSoc - dist * socPerMile;
+        return { station: s, dist, dToDest, arrival };
+      })
+      .filter(item => item.arrival >= MIN_POINT_SOC);
+
+    if (reachable.length === 0) {
+      // No station is reachable without dropping below 10% — do not fabricate fake stations
+      break;
+    }
+
+    // Check if any reachable station can finish within <= 80%
+    const canCompleteAt80 = reachable.filter(item => {
+      const socNeeded = item.dToDest * socPerMile;
+      return (FAST_CHARGE_CAP_SOC - socNeeded) >= targetDestSoc;
+    });
 
     let chosenStation: ChargingStation;
+    let chosenItem: typeof reachable[0];
 
-    if (reachable.length > 0) {
-      // Check if any reachable station allows completing the journey in 1 more leg (charging to 90%)
-      const canCompleteJourney = reachable.filter(item => {
-        const remainingDist = getDistanceMiles(item.station.position, destination);
-        const socNeeded = remainingDist * socPerMile;
-        return (90 - socNeeded) >= targetDestSoc;
+    if (canCompleteAt80.length > 0) {
+      const canCompleteAt80With20 = canCompleteAt80.filter(item => item.arrival >= PREFERRED_ARRIVAL_SOC);
+      const pool = canCompleteAt80With20.length > 0 ? canCompleteAt80With20 : canCompleteAt80;
+      pool.sort((a, b) => {
+        const scoreA = a.dist + a.dToDest + Math.abs(a.arrival - 25) * 0.5;
+        const scoreB = b.dist + b.dToDest + Math.abs(b.arrival - 25) * 0.5;
+        return scoreA - scoreB;
+      });
+      chosenItem = pool[0];
+      chosenStation = chosenItem.station;
+    } else {
+      // Pick the furthest progress reachable station keeping arrival >= 20% whenever possible
+      reachable.sort((a, b) => {
+        if (a.arrival >= PREFERRED_ARRIVAL_SOC && b.arrival >= PREFERRED_ARRIVAL_SOC) {
+          return a.dToDest - b.dToDest;
+        }
+        if (a.arrival >= PREFERRED_ARRIVAL_SOC) return -1;
+        if (b.arrival >= PREFERRED_ARRIVAL_SOC) return 1;
+        return a.dToDest - b.dToDest;
       });
 
-      if (canCompleteJourney.length > 0) {
-        // Pick the station closest to the balanced midpoint or with most comfortable arrival SoC (15-28%)
-        canCompleteJourney.sort((a, b) => Math.abs(a.arrival - 22) - Math.abs(b.arrival - 22));
-        chosenStation = canCompleteJourney[0].station;
-      } else {
-        // Multiple stops remaining: pick the furthest reachable station that maintains at least 12% SoC
-        reachable.sort((a, b) => {
-          if (a.arrival >= 12 && b.arrival >= 12) {
-            return b.dist - a.dist;
-          }
-          return b.arrival - a.arrival;
+      const bestForward = reachable[0];
+      // Check if there are stations closer to destination reachable after charging to 80% at bestForward
+      const furtherStationsReachableAt80 = remainingStations.some(s => {
+        if (s.id === bestForward.station.id) return false;
+        const dToDest = getDistanceMiles(s.position, destination);
+        const dFromBest = getDistanceMiles(bestForward.station.position, s.position);
+        return dToDest < bestForward.dToDest && (FAST_CHARGE_CAP_SOC - dFromBest * socPerMile) >= PREFERRED_ARRIVAL_SOC;
+      });
+
+      const canCompleteAt95 = reachable.filter(item => (MAX_CHARGE_CAP_SOC - item.dToDest * socPerMile) >= targetDestSoc);
+
+      if (!furtherStationsReachableAt80 && canCompleteAt95.length > 0) {
+        canCompleteAt95.sort((a, b) => {
+          const a20 = a.arrival >= PREFERRED_ARRIVAL_SOC ? 0 : 1;
+          const b20 = b.arrival >= PREFERRED_ARRIVAL_SOC ? 0 : 1;
+          if (a20 !== b20) return a20 - b20;
+          return (a.dist + a.dToDest) - (b.dist + b.dToDest);
         });
-        chosenStation = reachable[0].station;
+        chosenItem = canCompleteAt95[0];
+        chosenStation = chosenItem.station;
+      } else {
+        chosenItem = bestForward;
+        chosenStation = bestForward.station;
       }
-    } else {
-      // If even the closest existing station exceeds remaining battery range,
-      // create a corridor charging waypoint at safe range (~18-20% reserve arrival)
-      const closestAhead = [...stationsAhead].sort(
-        (a, b) => getDistanceMiles(currentPos, a.position) - getDistanceMiles(currentPos, b.position)
-      )[0];
-      const safeLegDist = Math.max(30, Math.floor((currentSoc - 18) / socPerMile));
-      const distToClosest = Math.max(safeLegDist, getDistanceMiles(currentPos, closestAhead.position));
-      const frac = Math.min(0.9, Math.max(0.1, safeLegDist / distToClosest));
-
-      const synthPos: LatLng = {
-        lat: Number((currentPos.lat + frac * (closestAhead.position.lat - currentPos.lat)).toFixed(4)),
-        lng: Number((currentPos.lng + frac * (closestAhead.position.lng - currentPos.lng)).toFixed(4))
-      };
-      const approxDistFromStart = Math.round(getDistanceMiles(origin, synthPos));
-
-      chosenStation = {
-        id: `synth-waypoint-${selected.length + 1}-${approxDistFromStart}`,
-        name: `Tesla Supercharger - Corridor Travel Plaza (Mile ${approxDistFromStart})`,
-        address: `Interstate Travel Plaza, Milepost ${approxDistFromStart}`,
-        position: synthPos,
-        speedKw: 250,
-        chargerType: "V3 Supercharger",
-        plugAndCharge: true,
-        connectorType: "NACS",
-        totalStalls: 16,
-        availableStalls: 10,
-        detourTimeMinutes: 1,
-        costPerKwh: 0.38,
-        status: "operational"
-      };
     }
 
     selected.push(chosenStation);
 
-    // Advance position and battery state
-    const legDist = getDistanceMiles(currentPos, chosenStation.position);
-    const arrivalSoc = Math.round(currentSoc - (legDist * socPerMile));
-
-    const remainingDist = getDistanceMiles(chosenStation.position, destination);
+    const arrivalSoc = Math.round(chosenItem.arrival);
+    const remainingDist = chosenItem.dToDest;
     const socNeededToDest = remainingDist * socPerMile;
 
     let nextDeparture: number;
-    if (socNeededToDest + targetDestSoc <= 92) {
-      nextDeparture = Math.min(95, Math.ceil(socNeededToDest + targetDestSoc));
+    if (socNeededToDest + targetDestSoc + 5 <= FAST_CHARGE_CAP_SOC) {
+      nextDeparture = Math.max(arrivalSoc + 1, Math.ceil(socNeededToDest + targetDestSoc + 5));
+    } else if (socNeededToDest + targetDestSoc <= FAST_CHARGE_CAP_SOC) {
+      nextDeparture = FAST_CHARGE_CAP_SOC;
     } else {
-      nextDeparture = 85;
+      // Check if there's an intermediate stop ahead we can reach at <= 80%
+      const nextStopsAhead = remainingStations.filter(s => {
+        const d = getDistanceMiles(s.position, destination);
+        return s.id !== chosenStation.id && d >= 1 && d < remainingDist;
+      });
+      const canReachNextAt80 = nextStopsAhead.some(
+        s => (FAST_CHARGE_CAP_SOC - getDistanceMiles(chosenStation.position, s.position) * socPerMile) >= MIN_POINT_SOC
+      );
+      if (canReachNextAt80) {
+        nextDeparture = FAST_CHARGE_CAP_SOC;
+      } else if (socNeededToDest + targetDestSoc + 5 <= MAX_CHARGE_CAP_SOC) {
+        nextDeparture = Math.min(MAX_CHARGE_CAP_SOC, Math.max(arrivalSoc + 1, Math.ceil(socNeededToDest + targetDestSoc + 5)));
+      } else {
+        nextDeparture = MAX_CHARGE_CAP_SOC;
+      }
     }
 
     currentPos = chosenStation.position;
-    currentSoc = Math.max(nextDeparture, arrivalSoc);
+    currentSoc = Math.min(MAX_CHARGE_CAP_SOC, nextDeparture);
 
-    // Remove chosen and stations behind it
     remainingStations = remainingStations.filter(s => {
-      return getDistanceMiles(s.position, destination) < remainingDist - 8;
+      return s.id !== chosenStation.id && getDistanceMiles(s.position, destination) < remainingDist;
     });
-  }
-
-  // Fallback if simulation generated 0 stops but trip is not safe
-  if (selected.length === 0 && directArrivalSoc < targetDestSoc && corridorStations.length > 0) {
-    const needed = Math.max(1, Math.min(corridorStations.length, Math.ceil(oneWayDistanceMiles / 160)));
-    const balanced = pickEvenlySpacedStations(corridorStations, needed);
-    return {
-      activeStations: balanced,
-      preferenceNote: `Auto: ${balanced.length} optimal stop${balanced.length > 1 ? 's' : ''} planned for maximum efficiency`
-    };
   }
 
   return {
     activeStations: selected,
-    preferenceNote: `Auto: ${selected.length} optimal stop${selected.length > 1 ? 's' : ''} planned for maximum efficiency`
+    preferenceNote: `Auto: ${selected.length} optimal stop${selected.length !== 1 ? 's' : ''} planned`
   };
 }
 
 /**
- * Calculates battery SoC progression, arrival %, required departure %, and charge time
- * for a sequence of charging stations along a route (One-Way or Two-Way Round Trip)
- * taking into account user-selected number of stops.
+ * Builds validated stops for a directed leg, capping charge-to at 80% unless >80% is truly required.
+ * Prunes any unnecessary stop where targetDepartureSoc <= arrivalSoc or chargeMinutes === 0.
  */
+function buildValidatedLegStops(params: {
+  startPos: LatLng;
+  endPos: LatLng;
+  candidateStations: ChargingStation[];
+  startSoc: number;
+  endGoalSoc: number;
+  extraRemainingDistAfterEnd?: number;
+  capFinalStopAt80?: boolean;
+  socPerMile: number;
+  specs: VehicleSpecs;
+  weatherAdjustment?: WeatherAdjustmentConfig;
+  legType: 'outbound' | 'return';
+  initialCumulativeDistance: number;
+  initialStopIndex: number;
+}): {
+  stops: CalculatedStationStop[];
+  endArrivalSoc: number;
+  legTotalDistanceMiles: number;
+  endCumulativeDistance: number;
+  nextStopIndex: number;
+  lowestSocInLeg: number;
+  criticalStopIndex: number | null;
+} {
+  const {
+    startPos,
+    endPos,
+    candidateStations,
+    startSoc,
+    endGoalSoc,
+    extraRemainingDistAfterEnd = 0,
+    capFinalStopAt80 = false,
+    socPerMile,
+    specs,
+    weatherAdjustment,
+    legType,
+    initialCumulativeDistance,
+    initialStopIndex
+  } = params;
+
+  let active = [...candidateStations];
+
+  while (active.length > 0) {
+    const legDistances: number[] = [];
+    let prev = startPos;
+    for (const s of active) {
+      legDistances.push(Math.max(1, getDistanceMiles(prev, s.position)));
+      prev = s.position;
+    }
+    legDistances.push(Math.max(1, getDistanceMiles(prev, endPos)));
+
+    const stops: CalculatedStationStop[] = [];
+    let currentSoc = startSoc;
+    let cumulativeDistance = initialCumulativeDistance;
+    let stopCounter = initialStopIndex;
+    let lowestSocInLeg = startSoc;
+    let criticalStopIndex: number | null = null;
+    let prunedIdx = -1;
+
+    for (let i = 0; i < active.length; i++) {
+      const station = active[i];
+      const legDist = legDistances[i];
+      cumulativeDistance += legDist;
+      const arrivalSoc = Math.round(currentSoc - legDist * socPerMile);
+      lowestSocInLeg = Math.min(lowestSocInLeg, arrivalSoc);
+      const safeArrivalSoc = Math.max(0, arrivalSoc);
+
+      const isFinalStop = i === active.length - 1;
+      const nextLegDist = legDistances[i + 1];
+
+      let targetDepartureSoc: number;
+      let stopReason: string;
+
+      if (isFinalStop) {
+        const remainingDist = nextLegDist + extraRemainingDistAfterEnd;
+        const neededSoc = Math.ceil(remainingDist * socPerMile + endGoalSoc + 5);
+        const minToReachEnd = Math.ceil(nextLegDist * socPerMile + Math.max(MIN_POINT_SOC, endGoalSoc));
+        if (capFinalStopAt80 && minToReachEnd <= FAST_CHARGE_CAP_SOC) {
+          targetDepartureSoc = Math.min(FAST_CHARGE_CAP_SOC, neededSoc);
+        } else {
+          targetDepartureSoc = Math.min(MAX_CHARGE_CAP_SOC, neededSoc);
+        }
+        stopReason = legType === 'return'
+          ? `Recharge to return home with ≥${endGoalSoc}%`
+          : `Recharge for next segment`;
+      } else {
+        // Reach next stop with >= 20% whenever <= 80% charge allows, falling back above 80% only if needed
+        const neededWith20Buffer = Math.ceil(nextLegDist * socPerMile + PREFERRED_ARRIVAL_SOC);
+        const neededWith10Floor = Math.ceil(nextLegDist * socPerMile + MIN_POINT_SOC + 5);
+        if (neededWith20Buffer <= FAST_CHARGE_CAP_SOC) {
+          targetDepartureSoc = neededWith20Buffer;
+        } else if (neededWith10Floor <= FAST_CHARGE_CAP_SOC) {
+          targetDepartureSoc = FAST_CHARGE_CAP_SOC;
+        } else {
+          targetDepartureSoc = Math.min(MAX_CHARGE_CAP_SOC, neededWith20Buffer);
+        }
+        stopReason = 'Recharge to reach next stop with buffer';
+      }
+
+      if (targetDepartureSoc <= safeArrivalSoc) {
+        prunedIdx = i;
+        break;
+      }
+
+      const chargeNeededPercent = targetDepartureSoc - safeArrivalSoc;
+      const estimatedChargeMinutes = calculateBzChargeMinutes(
+        safeArrivalSoc,
+        targetDepartureSoc,
+        station.speedKw,
+        specs,
+        weatherAdjustment
+      );
+
+      if (estimatedChargeMinutes <= 0) {
+        prunedIdx = i;
+        break;
+      }
+
+      if (arrivalSoc <= 0 && criticalStopIndex === null) criticalStopIndex = stopCounter;
+
+      stops.push({
+        station,
+        stopIndex: stopCounter++,
+        legType,
+        distanceFromPrevMiles: legDist,
+        distanceFromOriginMiles: cumulativeDistance,
+        arrivalSoc,
+        targetDepartureSoc,
+        chargeNeededPercent,
+        estimatedChargeMinutes,
+        arrivalWarning: arrivalSoc < MIN_POINT_SOC,
+        arrivalCritical: arrivalSoc <= 0,
+        above80Note: targetDepartureSoc > FAST_CHARGE_CAP_SOC
+          ? `Needed to finish at ${endGoalSoc}% · charging slows above 80%`
+          : undefined,
+        stopReason
+      });
+
+      currentSoc = targetDepartureSoc;
+    }
+
+    if (prunedIdx !== -1) {
+      active.splice(prunedIdx, 1);
+      continue;
+    }
+
+    const lastLegDist = legDistances[legDistances.length - 1];
+    cumulativeDistance += lastLegDist;
+    const rawEndArrival = Math.round(currentSoc - lastLegDist * socPerMile);
+    lowestSocInLeg = Math.min(lowestSocInLeg, rawEndArrival);
+    const endArrivalSoc = Math.max(0, rawEndArrival);
+    const legTotalDistanceMiles = legDistances.reduce((a, b) => a + b, 0);
+
+    return {
+      stops,
+      endArrivalSoc,
+      legTotalDistanceMiles,
+      endCumulativeDistance: cumulativeDistance,
+      nextStopIndex: stopCounter,
+      lowestSocInLeg,
+      criticalStopIndex
+    };
+  }
+
+  const directDist = Math.max(1, getDistanceMiles(startPos, endPos));
+  const rawEndArrival = Math.round(startSoc - directDist * socPerMile);
+  return {
+    stops: [],
+    endArrivalSoc: Math.max(0, rawEndArrival),
+    legTotalDistanceMiles: directDist,
+    endCumulativeDistance: initialCumulativeDistance + directDist,
+    nextStopIndex: initialStopIndex,
+    lowestSocInLeg: Math.min(startSoc, rawEndArrival),
+    criticalStopIndex: rawEndArrival < 0 ? initialStopIndex : null
+  };
+}
+
+/**
+ * Computes a safe recommended starting SoC that is strictly greater than current startingSoc
+ * whenever the route encounters a sub-10% battery deficit.
+ */
+function computeRecommendedMinStartingSoc(
+  currentStartingSoc: number,
+  lowestRawSoc: number,
+  firstLegDeficitSoc: number
+): number {
+  const deficit = Math.max(1, Math.ceil(MIN_POINT_SOC - Math.min(lowestRawSoc, firstLegDeficitSoc)));
+  return Math.min(100, Math.max(currentStartingSoc + 5, currentStartingSoc + deficit));
+}
+
+function isWithin20KmOfPoint(a: LatLng, b: LatLng): boolean {
+  return getDistanceMiles(a, b) * 1.609344 <= 20;
+}
+
 export function calculateRouteChargeTelemetry(
   startingSoc: number,
   originCoords: LatLng | null,
@@ -407,13 +724,15 @@ export function calculateRouteChargeTelemetry(
   targetDestinationSoc: number = 20,
   tripType: TripType = 'one-way',
   hasDestinationCharging: boolean = false,
-  stopsPreference: StopsPreference = 'auto'
+  stopsPreference: StopsPreference = 'auto',
+  weatherAdjustment?: WeatherAdjustmentConfig,
+  homeChargingActive: boolean = false
 ): RouteChargeSummary {
   const safeStartingSoc = Math.min(100, Math.max(5, startingSoc));
   const safeTargetDestSoc = Math.min(95, Math.max(10, targetDestinationSoc));
-  
-  // Calculate effective range accounting for weather, aerodynamic load, and user customizations
-  const { effectiveRangeMiles, consumptionPenaltyPercent, explanation: rangeAdjustmentExplanation } = getEffectiveVehicleRange(specs);
+
+  const { effectiveRangeMiles, consumptionPenaltyPercent, explanation: rangeAdjustmentExplanation } =
+    getEffectiveVehicleRange(specs, weatherAdjustment);
   const socPerMile = 100 / Math.max(50, effectiveRangeMiles);
 
   if (!originCoords || !destCoords) {
@@ -428,8 +747,10 @@ export function calculateRouteChargeTelemetry(
       outboundStops: [],
       returnStops: [],
       hasLowSocWarning: false,
+      cannotCompleteSafely: false,
+      lowestPointSoc: safeStartingSoc,
       criticalStopIndex: null,
-      recommendedMinStartingSoc: 20,
+      recommendedMinStartingSoc: safeStartingSoc,
       isDirectRoute: true,
       directDistanceMiles: 0,
       directSocUsed: 0,
@@ -441,14 +762,17 @@ export function calculateRouteChargeTelemetry(
       stopsPreferenceNote: 'Awaiting route coordinates',
       effectiveRangeMiles,
       consumptionPenaltyPercent,
-      rangeAdjustmentExplanation
+      rangeAdjustmentExplanation,
+      homeChargingActive,
+      droppedNearHomeStopForGoal: false,
+      droppedNearDestStopForGoal: false
     };
   }
 
   const oneWayDistanceMiles = getDistanceMiles(originCoords, destCoords);
   const totalTripDistanceMiles = tripType === 'two-way' ? oneWayDistanceMiles * 2 : oneWayDistanceMiles;
   const totalTripSocUsed = Math.round(totalTripDistanceMiles * socPerMile);
-  const directArrivalSoc = Math.round(safeStartingSoc - totalTripSocUsed);
+  const directArrivalSoc = Math.round(safeStartingSoc - totalTripDistanceMiles * socPerMile);
 
   // -------------------------------------------------------------
   // Case A: ONE-WAY TRIP
@@ -465,9 +789,57 @@ export function calculateRouteChargeTelemetry(
       stopsPreference
     );
 
-    // If no active stations (either direct or no chargers available)
-    if (activeStations.length === 0) {
-      const isDirectSafe = directArrivalSoc >= safeTargetDestSoc && directArrivalSoc >= 15;
+    let validated = buildValidatedLegStops({
+      startPos: originCoords,
+      endPos: destCoords,
+      candidateStations: activeStations,
+      startSoc: safeStartingSoc,
+      endGoalSoc: safeTargetDestSoc,
+      socPerMile,
+      specs,
+      weatherAdjustment,
+      legType: 'outbound',
+      initialCumulativeDistance: 0,
+      initialStopIndex: 0
+    });
+
+    const nearEndDropActive = homeChargingActive || hasDestinationCharging;
+    let droppedNearHomeStopForGoal = false;
+    let droppedNearDestStopForGoal = false;
+    if (nearEndDropActive && stopsPreference === 'auto' && validated.stops.length > 0) {
+      const lastStop = validated.stops[validated.stops.length - 1];
+      if (isWithin20KmOfPoint(lastStop.station.position, destCoords)) {
+        const simWithoutLast = buildValidatedLegStops({
+          startPos: originCoords,
+          endPos: destCoords,
+          candidateStations: validated.stops.slice(0, -1).map(s => s.station),
+          startSoc: safeStartingSoc,
+          endGoalSoc: safeTargetDestSoc,
+          socPerMile,
+          specs,
+          weatherAdjustment,
+          legType: 'outbound',
+          initialCumulativeDistance: 0,
+          initialStopIndex: 0
+        });
+        if (simWithoutLast.lowestSocInLeg >= MIN_POINT_SOC && simWithoutLast.endArrivalSoc >= MIN_POINT_SOC) {
+          validated = simWithoutLast;
+          if (homeChargingActive) {
+            droppedNearHomeStopForGoal = true;
+          } else {
+            droppedNearDestStopForGoal = true;
+          }
+        }
+      }
+    }
+
+    const droppedAnyNearEndStop = droppedNearHomeStopForGoal || droppedNearDestStopForGoal;
+
+    if (validated.stops.length === 0) {
+      const lowestPoint = Math.min(safeStartingSoc, directArrivalSoc);
+      const cannotCompleteSafely = lowestPoint < MIN_POINT_SOC;
+      const isDirectSafe =
+        !cannotCompleteSafely && (droppedAnyNearEndStop || directArrivalSoc >= safeTargetDestSoc);
       return {
         startingSoc: safeStartingSoc,
         targetDestinationSoc: safeTargetDestSoc,
@@ -477,137 +849,66 @@ export function calculateRouteChargeTelemetry(
         stops: [],
         outboundStops: [],
         returnStops: [],
-        hasLowSocWarning: directArrivalSoc < 15 || directArrivalSoc < safeTargetDestSoc,
+        hasLowSocWarning: cannotCompleteSafely || (!droppedAnyNearEndStop && directArrivalSoc < safeTargetDestSoc),
+        cannotCompleteSafely,
+        lowestPointSoc: lowestPoint,
         criticalStopIndex: directArrivalSoc < 0 ? 0 : null,
-        recommendedMinStartingSoc: Math.min(100, Math.ceil(totalTripSocUsed + safeTargetDestSoc)),
+        recommendedMinStartingSoc: computeRecommendedMinStartingSoc(safeStartingSoc, lowestPoint, directArrivalSoc),
         isDirectRoute: isDirectSafe,
         directDistanceMiles: oneWayDistanceMiles,
         directSocUsed: totalTripSocUsed,
         directArrivalSoc,
         tripType,
+        hasDestinationCharging,
         stopsPreference,
         plannedStopCount: 0,
-        stopsPreferenceNote: preferenceNote || (isDirectSafe ? 'Direct route optimal' : 'Charging needed along corridor to reach destination target SoC'),
+        stopsPreferenceNote: preferenceNote,
         effectiveRangeMiles,
         consumptionPenaltyPercent,
-        rangeAdjustmentExplanation
+        rangeAdjustmentExplanation,
+        homeChargingActive,
+        droppedNearHomeStopForGoal,
+        droppedNearDestStopForGoal
       };
     }
 
-    // Calculate segments with activeStations
-    const legDistances: number[] = [];
-    let prevPos = originCoords;
-    for (const station of activeStations) {
-      const legDist = Math.max(8, getDistanceMiles(prevPos, station.position));
-      legDistances.push(legDist);
-      prevPos = station.position;
-    }
-    const lastLegDist = Math.max(8, getDistanceMiles(prevPos, destCoords));
-    legDistances.push(lastLegDist);
-
-    const calculatedStops: CalculatedStationStop[] = [];
-    let currentSoc = safeStartingSoc;
-    let totalChargeMinutes = 0;
-    let hasLowSocWarning = false;
-    let criticalStopIndex: number | null = null;
-    let cumulativeDistance = 0;
-
-    for (let i = 0; i < activeStations.length; i++) {
-      const station = activeStations[i];
-      const legDist = legDistances[i];
-      cumulativeDistance += legDist;
-      const socUsed = legDist * socPerMile;
-      const arrivalSoc = Math.round(currentSoc - socUsed);
-      const safeArrivalSoc = Math.max(0, arrivalSoc);
-
-      if (arrivalSoc < 15) hasLowSocWarning = true;
-      if (arrivalSoc <= 0 && criticalStopIndex === null) criticalStopIndex = i;
-
-      const nextLegDist = legDistances[i + 1];
-      const nextLegSocNeeded = nextLegDist * socPerMile;
-      const isFinalStop = i === activeStations.length - 1;
-      const requiredBuffer = isFinalStop ? safeTargetDestSoc : 15;
-      const minSocNeededForNextLeg = Math.ceil(nextLegSocNeeded + requiredBuffer);
-
-      let targetDepartureSoc: number;
-      let chargeNeededPercent: number;
-      let stopReason: string | undefined;
-
-      const isCustomMultiStop = typeof stopsPreference === 'number' && stopsPreference > 1;
-
-      if (arrivalSoc >= minSocNeededForNextLeg && !isCustomMultiStop) {
-        targetDepartureSoc = Math.min(95, arrivalSoc);
-        chargeNeededPercent = 0;
-        stopReason = 'Battery sufficient for next route segment';
-      } else {
-        const baseTarget = Math.max(minSocNeededForNextLeg, isCustomMultiStop ? Math.min(80, safeArrivalSoc + 25) : 60);
-        targetDepartureSoc = Math.min(95, Math.max(baseTarget, safeArrivalSoc + 10));
-        chargeNeededPercent = Math.max(0, targetDepartureSoc - safeArrivalSoc);
-        
-        if (isFinalStop && safeTargetDestSoc > 20) {
-          stopReason = `Charged to meet your ${safeTargetDestSoc}% destination arrival goal`;
-        } else if (isCustomMultiStop) {
-          stopReason = `Stop ${i + 1} of ${activeStations.length}: High-speed top-up`;
-        } else {
-          stopReason = 'Recharge required for next route segment';
-        }
-      }
-
-      if (arrivalSoc <= 0) {
-        stopReason = `⚠️ Range deficit: leg of ${Math.round(legDist)} mi exceeds battery charge without intermediate top-up`;
-      }
-
-      const effectiveKw = Math.min(station.speedKw, specs.maxChargeRateKw) * 0.85;
-      const kWhDelivered = (chargeNeededPercent / 100) * specs.batteryCapacityKwh;
-      const estimatedChargeMinutes = chargeNeededPercent > 0 
-        ? Math.max(4, Math.round((kWhDelivered / effectiveKw) * 60))
-        : 0;
-
-      totalChargeMinutes += estimatedChargeMinutes;
-
-      calculatedStops.push({
-        station,
-        stopIndex: i,
-        legType: 'outbound',
-        distanceFromPrevMiles: legDist,
-        distanceFromOriginMiles: cumulativeDistance,
-        arrivalSoc,
-        targetDepartureSoc,
-        chargeNeededPercent,
-        estimatedChargeMinutes,
-        arrivalWarning: arrivalSoc < 15,
-        arrivalCritical: arrivalSoc <= 0,
-        stopReason
-      });
-
-      currentSoc = targetDepartureSoc;
-    }
-
-    const finalArrivalSoc = Math.round(currentSoc - (legDistances[legDistances.length - 1] * socPerMile));
+    const totalChargeMinutes = validated.stops.reduce((sum, s) => sum + s.estimatedChargeMinutes, 0);
+    const lowestPointSoc = validated.lowestSocInLeg;
+    const cannotCompleteSafely = lowestPointSoc < MIN_POINT_SOC;
 
     return {
       startingSoc: safeStartingSoc,
       targetDestinationSoc: safeTargetDestSoc,
-      destinationArrivalSoc: Math.max(0, finalArrivalSoc),
-      totalDistanceMiles: legDistances.reduce((a, b) => a + b, 0),
+      destinationArrivalSoc: validated.endArrivalSoc,
+      totalDistanceMiles: validated.legTotalDistanceMiles,
       totalChargeMinutes,
-      stops: calculatedStops,
-      outboundStops: calculatedStops,
+      stops: validated.stops,
+      outboundStops: validated.stops,
       returnStops: [],
-      hasLowSocWarning: hasLowSocWarning || finalArrivalSoc < 15,
-      criticalStopIndex,
-      recommendedMinStartingSoc: Math.min(100, Math.ceil((legDistances[0] * socPerMile) + 20)),
+      hasLowSocWarning: cannotCompleteSafely || (!droppedAnyNearEndStop && validated.endArrivalSoc < safeTargetDestSoc),
+      cannotCompleteSafely,
+      lowestPointSoc,
+      criticalStopIndex: validated.criticalStopIndex,
+      recommendedMinStartingSoc: computeRecommendedMinStartingSoc(
+        safeStartingSoc,
+        lowestPointSoc,
+        validated.stops[0].arrivalSoc
+      ),
       isDirectRoute: false,
       directDistanceMiles: oneWayDistanceMiles,
       directSocUsed: totalTripSocUsed,
       directArrivalSoc,
       tripType,
+      hasDestinationCharging,
       stopsPreference,
-      plannedStopCount: calculatedStops.length,
+      plannedStopCount: validated.stops.length,
       stopsPreferenceNote: preferenceNote,
       effectiveRangeMiles,
       consumptionPenaltyPercent,
-      rangeAdjustmentExplanation
+      rangeAdjustmentExplanation,
+      homeChargingActive,
+      droppedNearHomeStopForGoal,
+      droppedNearDestStopForGoal
     };
   }
 
@@ -617,278 +918,422 @@ export function calculateRouteChargeTelemetry(
   const outboundCorridor = filterStationsAlongCorridor(originCoords, destCoords, stations);
   const returnCorridor = filterStationsAlongCorridor(destCoords, originCoords, stations);
 
-  const outboundSocUsedDirect = Math.round(oneWayDistanceMiles * socPerMile);
-  const turnaroundArrivalSocWithoutCharging = Math.round(safeStartingSoc - outboundSocUsedDirect);
+  const outboundDirectSocUsed = oneWayDistanceMiles * socPerMile;
+  const turnaroundDirectSoc = Math.round(safeStartingSoc - outboundDirectSocUsed);
 
-  // Determine active stations for outbound and return
-  let activeOutboundStations: ChargingStation[] = [];
-  let activeReturnStations: ChargingStation[] = [];
+  let directAfterDestSoc = turnaroundDirectSoc;
+  let directDestChargeAdded = 0;
+  if (hasDestinationCharging && turnaroundDirectSoc >= MIN_POINT_SOC) {
+    directDestChargeAdded = Math.max(0, 90 - turnaroundDirectSoc);
+    directAfterDestSoc = Math.max(turnaroundDirectSoc, 90);
+  }
+  const directReturnArrivalSoc = (hasDestinationCharging && turnaroundDirectSoc >= MIN_POINT_SOC)
+    ? Math.round(directAfterDestSoc - outboundDirectSocUsed)
+    : Math.round(safeStartingSoc - totalTripDistanceMiles * socPerMile);
+
+  // 1. Direct round-trip gate:
+  // 0 stops iff turnaround >= 10% AND final return >= goal AND >= 10%
+  const canCompleteRoundTripDirectly =
+    turnaroundDirectSoc >= MIN_POINT_SOC &&
+    directReturnArrivalSoc >= safeTargetDestSoc &&
+    directReturnArrivalSoc >= MIN_POINT_SOC;
+
+  if (stopsPreference === 0 || (stopsPreference === 'auto' && canCompleteRoundTripDirectly)) {
+    const lowestPointSoc = Math.min(safeStartingSoc, turnaroundDirectSoc, directReturnArrivalSoc);
+    const cannotCompleteSafely = lowestPointSoc < MIN_POINT_SOC;
+    return {
+      startingSoc: safeStartingSoc,
+      targetDestinationSoc: safeTargetDestSoc,
+      destinationArrivalSoc: Math.max(0, turnaroundDirectSoc),
+      returnArrivalSoc: Math.max(0, directReturnArrivalSoc),
+      totalDistanceMiles: totalTripDistanceMiles,
+      totalChargeMinutes: 0,
+      stops: [],
+      outboundStops: [],
+      returnStops: [],
+      hasLowSocWarning: cannotCompleteSafely || directReturnArrivalSoc < safeTargetDestSoc,
+      cannotCompleteSafely,
+      lowestPointSoc,
+      criticalStopIndex: (turnaroundDirectSoc < 0 || directReturnArrivalSoc < 0) ? 0 : null,
+      recommendedMinStartingSoc: computeRecommendedMinStartingSoc(
+        safeStartingSoc,
+        lowestPointSoc,
+        turnaroundDirectSoc
+      ),
+      isDirectRoute: canCompleteRoundTripDirectly,
+      directDistanceMiles: totalTripDistanceMiles,
+      directSocUsed: totalTripSocUsed,
+      directArrivalSoc: directReturnArrivalSoc,
+      tripType,
+      turnaroundDestinationSoc: Math.max(0, turnaroundDirectSoc),
+      hasDestinationCharging,
+      destinationChargeAddedSoc: directDestChargeAdded,
+      stopsPreference,
+      plannedStopCount: 0,
+      stopsPreferenceNote: canCompleteRoundTripDirectly
+        ? 'Direct round trip optimal (no charging stops needed)'
+        : 'Direct round trip — insufficient charge for safe loop',
+      effectiveRangeMiles,
+      consumptionPenaltyPercent,
+      rangeAdjustmentExplanation,
+      homeChargingActive,
+      droppedNearHomeStopForGoal: false
+    };
+  }
+
+  // 2. Plan outbound & return stops when direct round trip cannot complete safely/at goal
+  let candidateOutboundStations: ChargingStation[] = [];
+  let candidateReturnStations: ChargingStation[] = [];
+  let outboundGoal = 20;
+  let extraOutboundDistAfterTurnaround = 0;
+  let capLastOutboundAt80 = false;
   let preferenceNote = '';
 
-  if (stopsPreference === 0) {
-    activeOutboundStations = [];
-    activeReturnStations = [];
-    preferenceNote = directArrivalSoc >= safeTargetDestSoc
-      ? 'Direct round-trip selected by user (0 stops)'
-      : 'User selected 0 stops for round-trip - caution: insufficient battery for full loop';
-  } else if (typeof stopsPreference === 'number' && stopsPreference > 0) {
+  if (typeof stopsPreference === 'number' && stopsPreference > 0) {
     const k = stopsPreference;
     if (k === 1) {
-      if (turnaroundArrivalSocWithoutCharging < 20 || !hasDestinationCharging) {
-        if (turnaroundArrivalSocWithoutCharging < 15 && outboundCorridor.length > 0) {
-          activeOutboundStations = pickEvenlySpacedStations(outboundCorridor, 1);
-        } else if (returnCorridor.length > 0) {
-          activeReturnStations = pickEvenlySpacedStations(returnCorridor, 1);
-        } else if (outboundCorridor.length > 0) {
-          activeOutboundStations = pickEvenlySpacedStations(outboundCorridor, 1);
-        }
+      if (turnaroundDirectSoc < 20 && outboundCorridor.length > 0) {
+        candidateOutboundStations = pickEvenlySpacedStations(outboundCorridor, 1);
       } else if (returnCorridor.length > 0) {
-        activeReturnStations = pickEvenlySpacedStations(returnCorridor, 1);
+        candidateReturnStations = pickEvenlySpacedStations(returnCorridor, 1);
+      } else if (outboundCorridor.length > 0) {
+        candidateOutboundStations = pickEvenlySpacedStations(outboundCorridor, 1);
       }
-    } else if (k === 2) {
-      activeOutboundStations = outboundCorridor.length > 0 ? pickEvenlySpacedStations(outboundCorridor, 1) : [];
-      activeReturnStations = returnCorridor.length > 0 ? pickEvenlySpacedStations(returnCorridor, 1) : [];
     } else {
       const outboundCount = Math.floor(k / 2);
       const returnCount = k - outboundCount;
-      activeOutboundStations = pickEvenlySpacedStations(outboundCorridor, outboundCount);
-      activeReturnStations = pickEvenlySpacedStations(returnCorridor, returnCount);
+      candidateOutboundStations = pickEvenlySpacedStations(outboundCorridor, outboundCount);
+      candidateReturnStations = pickEvenlySpacedStations(returnCorridor, returnCount);
     }
-    preferenceNote = `User selected ${activeOutboundStations.length + activeReturnStations.length} stops (${activeOutboundStations.length} outbound, ${activeReturnStations.length} return)`;
-  } else {
-    // 'auto' mode
-    if (directArrivalSoc >= safeTargetDestSoc && directArrivalSoc >= 15 && hasDestinationCharging) {
-      activeOutboundStations = [];
-      activeReturnStations = [];
-      preferenceNote = 'Auto: Direct round trip with destination charging (0 highway stops needed)';
+    preferenceNote = `${candidateOutboundStations.length + candidateReturnStations.length} round-trip stops selected`;
+  } else if (hasDestinationCharging) {
+    // Destination charging available at turnaround (to 90%):
+    // Outbound only needs >= 10% at turnaround (preferring >= 15% if stopping outbound)
+    if (turnaroundDirectSoc >= MIN_POINT_SOC) {
+      candidateOutboundStations = [];
     } else {
       const outPlan = selectOptimalCorridorStops(
         originCoords,
         destCoords,
         outboundCorridor,
         safeStartingSoc,
-        safeTargetDestSoc,
+        15,
         socPerMile,
         'auto'
       );
-      activeOutboundStations = outPlan.activeStations;
+      candidateOutboundStations = outPlan.activeStations;
+      outboundGoal = 15;
+    }
 
-      const returnStartSoc = hasDestinationCharging ? 90 : Math.max(30, safeTargetDestSoc);
-      const returnPlan = selectOptimalCorridorStops(
+    const simOut = buildValidatedLegStops({
+      startPos: originCoords,
+      endPos: destCoords,
+      candidateStations: candidateOutboundStations,
+      startSoc: safeStartingSoc,
+      endGoalSoc: outboundGoal,
+      socPerMile,
+      specs,
+      weatherAdjustment,
+      legType: 'outbound',
+      initialCumulativeDistance: 0,
+      initialStopIndex: 0
+    });
+
+    const simAfterDest = simOut.endArrivalSoc >= MIN_POINT_SOC
+      ? Math.max(simOut.endArrivalSoc, 90)
+      : simOut.endArrivalSoc;
+
+    if (simAfterDest - outboundDirectSocUsed >= safeTargetDestSoc && simAfterDest - outboundDirectSocUsed >= MIN_POINT_SOC) {
+      candidateReturnStations = [];
+    } else {
+      const retPlan = selectOptimalCorridorStops(
         destCoords,
         originCoords,
         returnCorridor,
-        returnStartSoc,
+        simAfterDest,
         safeTargetDestSoc,
         socPerMile,
         'auto'
       );
-      activeReturnStations = returnPlan.activeStations;
+      candidateReturnStations = retPlan.activeStations;
+    }
+  } else {
+    // NO destination charging:
+    if (turnaroundDirectSoc < 20) {
+      // Rule 2: Prefer stopping BEFORE arriving at turnaround if arrival there would be < 20%
+      // Also consider chargers near turnaround (within ~15 km) which are already in outboundCorridor.
+      const outPlan = selectOptimalCorridorStops(
+        originCoords,
+        destCoords,
+        outboundCorridor,
+        safeStartingSoc,
+        20,
+        socPerMile,
+        'auto'
+      );
+      candidateOutboundStations = outPlan.activeStations;
 
-      preferenceNote = `Auto: ${activeOutboundStations.length + activeReturnStations.length} optimal round-trip stop${(activeOutboundStations.length + activeReturnStations.length) !== 1 ? 's' : ''}`;
+      if (candidateOutboundStations.length > 0) {
+        const lastOut = candidateOutboundStations[candidateOutboundStations.length - 1];
+        const distLastOutToDest = Math.max(1, getDistanceMiles(lastOut.position, destCoords));
+        const neededForWholeReturn = Math.ceil((distLastOutToDest + oneWayDistanceMiles) * socPerMile + safeTargetDestSoc + 5);
+
+        if (neededForWholeReturn <= FAST_CHARGE_CAP_SOC) {
+          // Single outbound stop (<= 80%) covers turnaround AND full return home!
+          outboundGoal = safeTargetDestSoc;
+          extraOutboundDistAfterTurnaround = oneWayDistanceMiles;
+          capLastOutboundAt80 = true;
+          candidateReturnStations = [];
+        } else {
+          // Charge up to 80% on outbound (if return stop can finish cleanly <= 80%), or >80% if no return stop exists
+          const simOutAt80 = buildValidatedLegStops({
+            startPos: originCoords,
+            endPos: destCoords,
+            candidateStations: candidateOutboundStations,
+            startSoc: safeStartingSoc,
+            endGoalSoc: safeTargetDestSoc,
+            extraRemainingDistAfterEnd: oneWayDistanceMiles,
+            capFinalStopAt80: true,
+            socPerMile,
+            specs,
+            weatherAdjustment,
+            legType: 'outbound',
+            initialCumulativeDistance: 0,
+            initialStopIndex: 0
+          });
+
+          const retPlanFrom80 = selectOptimalCorridorStops(
+            destCoords,
+            originCoords,
+            returnCorridor,
+            simOutAt80.endArrivalSoc,
+            safeTargetDestSoc,
+            socPerMile,
+            'auto'
+          );
+
+          if (retPlanFrom80.activeStations.length > 0) {
+            outboundGoal = safeTargetDestSoc;
+            extraOutboundDistAfterTurnaround = oneWayDistanceMiles;
+            capLastOutboundAt80 = true;
+            candidateReturnStations = retPlanFrom80.activeStations;
+          } else if (neededForWholeReturn <= MAX_CHARGE_CAP_SOC) {
+            // No return stop available/needed if we charge past 80% at the outbound stop
+            outboundGoal = safeTargetDestSoc;
+            extraOutboundDistAfterTurnaround = oneWayDistanceMiles;
+            capLastOutboundAt80 = false;
+            candidateReturnStations = [];
+          } else {
+            // Very long trip: arrive at turnaround with enough to reach first return charger or >= 20%
+            let minTurnaroundNeeded = 20;
+            if (returnCorridor.length > 0) {
+              const firstRetDist = getDistanceMiles(destCoords, returnCorridor[0].position);
+              minTurnaroundNeeded = Math.min(45, Math.max(20, Math.ceil(firstRetDist * socPerMile + MIN_POINT_SOC)));
+            }
+            outboundGoal = minTurnaroundNeeded;
+            capLastOutboundAt80 = true;
+
+            const simOutLong = buildValidatedLegStops({
+              startPos: originCoords,
+              endPos: destCoords,
+              candidateStations: candidateOutboundStations,
+              startSoc: safeStartingSoc,
+              endGoalSoc: outboundGoal,
+              capFinalStopAt80: true,
+              socPerMile,
+              specs,
+              weatherAdjustment,
+              legType: 'outbound',
+              initialCumulativeDistance: 0,
+              initialStopIndex: 0
+            });
+
+            const retPlanLong = selectOptimalCorridorStops(
+              destCoords,
+              originCoords,
+              returnCorridor,
+              simOutLong.endArrivalSoc,
+              safeTargetDestSoc,
+              socPerMile,
+              'auto'
+            );
+            candidateReturnStations = retPlanLong.activeStations;
+          }
+        }
+      } else if (turnaroundDirectSoc >= MIN_POINT_SOC) {
+        // No outbound station matched, but turnaround is still >= 10% -> try return corridor
+        const retPlan = selectOptimalCorridorStops(
+          destCoords,
+          originCoords,
+          returnCorridor,
+          turnaroundDirectSoc,
+          safeTargetDestSoc,
+          socPerMile,
+          'auto'
+        );
+        candidateReturnStations = retPlan.activeStations;
+      }
+    } else {
+      // Turnaround direct arrival is >= 20%: outbound needs 0 stops; plan return stops
+      candidateOutboundStations = [];
+      const retPlan = selectOptimalCorridorStops(
+        destCoords,
+        originCoords,
+        returnCorridor,
+        turnaroundDirectSoc,
+        safeTargetDestSoc,
+        socPerMile,
+        'auto'
+      );
+      candidateReturnStations = retPlan.activeStations;
+
+      // Fallback if no return station is usable: try 1 outbound stop
+      if (candidateReturnStations.length === 0 && outboundCorridor.length > 0) {
+        const bestOut = pickMinimalDetourTopUpStation(
+          originCoords,
+          destCoords,
+          outboundCorridor,
+          safeStartingSoc,
+          Math.min(95, Math.ceil(oneWayDistanceMiles * socPerMile + safeTargetDestSoc)),
+          socPerMile,
+          true
+        );
+        if (bestOut) {
+          candidateOutboundStations = [bestOut];
+          outboundGoal = safeTargetDestSoc;
+          extraOutboundDistAfterTurnaround = oneWayDistanceMiles;
+          capLastOutboundAt80 = true;
+        }
+      }
     }
   }
 
-  // If direct round trip with 0 stops
-  if (activeOutboundStations.length === 0 && activeReturnStations.length === 0) {
-    const turnaroundSoc = Math.max(0, safeStartingSoc - outboundSocUsedDirect);
-    let afterDestSoc = turnaroundSoc;
-    let destinationChargeAddedSoc = 0;
-    if (hasDestinationCharging) {
-      destinationChargeAddedSoc = Math.max(0, 90 - turnaroundSoc);
-      afterDestSoc = 90;
-    }
-    const finalReturnArrivalSoc = Math.max(0, afterDestSoc - outboundSocUsedDirect);
+  // Build validated Outbound telemetry
+  const outboundTelemetry = buildValidatedLegStops({
+    startPos: originCoords,
+    endPos: destCoords,
+    candidateStations: candidateOutboundStations,
+    startSoc: safeStartingSoc,
+    endGoalSoc: outboundGoal,
+    extraRemainingDistAfterEnd: extraOutboundDistAfterTurnaround,
+    capFinalStopAt80: capLastOutboundAt80,
+    socPerMile,
+    specs,
+    weatherAdjustment,
+    legType: 'outbound',
+    initialCumulativeDistance: 0,
+    initialStopIndex: 0
+  });
 
-    const isDirectSafe = finalReturnArrivalSoc >= safeTargetDestSoc && finalReturnArrivalSoc >= 15 && turnaroundSoc >= 15;
-
-    return {
-      startingSoc: safeStartingSoc,
-      targetDestinationSoc: safeTargetDestSoc,
-      destinationArrivalSoc: turnaroundSoc,
-      returnArrivalSoc: finalReturnArrivalSoc,
-      totalDistanceMiles: totalTripDistanceMiles,
-      totalChargeMinutes: 0,
-      stops: [],
-      outboundStops: [],
-      returnStops: [],
-      hasLowSocWarning: finalReturnArrivalSoc < 15 || turnaroundSoc < 15 || finalReturnArrivalSoc < safeTargetDestSoc,
-      criticalStopIndex: (turnaroundSoc < 0 || finalReturnArrivalSoc < 0) ? 0 : null,
-      recommendedMinStartingSoc: Math.min(100, Math.ceil(totalTripSocUsed + safeTargetDestSoc)),
-      isDirectRoute: isDirectSafe,
-      directDistanceMiles: totalTripDistanceMiles,
-      directSocUsed: totalTripSocUsed,
-      directArrivalSoc: finalReturnArrivalSoc,
-      tripType,
-      turnaroundDestinationSoc: turnaroundSoc,
-      hasDestinationCharging,
-      destinationChargeAddedSoc,
-      stopsPreference,
-      plannedStopCount: 0,
-      stopsPreferenceNote: preferenceNote,
-      effectiveRangeMiles,
-      consumptionPenaltyPercent,
-      rangeAdjustmentExplanation
-    };
-  }
-
-  // Calculate Two-Way Stops Telemetry
-  const outboundStops: CalculatedStationStop[] = [];
-  const returnStops: CalculatedStationStop[] = [];
-  const allStops: CalculatedStationStop[] = [];
-  let totalChargeMinutes = 0;
-  let hasLowSocWarning = false;
-  let criticalStopIndex: number | null = null;
-
-  let currentSoc = safeStartingSoc;
-  let cumulativeDistance = 0;
-  let stopCounter = 0;
-
-  // 1. Calculate Outbound stops
-  let prevPos = originCoords;
-  for (let i = 0; i < activeOutboundStations.length; i++) {
-    const station = activeOutboundStations[i];
-    const legDist = Math.max(8, getDistanceMiles(prevPos, station.position));
-    cumulativeDistance += legDist;
-    const socUsed = legDist * socPerMile;
-    const arrivalSoc = Math.round(currentSoc - socUsed);
-    const safeArrivalSoc = Math.max(0, arrivalSoc);
-
-    if (arrivalSoc < 15) hasLowSocWarning = true;
-    if (arrivalSoc <= 0 && criticalStopIndex === null) criticalStopIndex = stopCounter;
-
-    const distToTurnaround = Math.max(8, getDistanceMiles(station.position, destCoords));
-    const nextSocNeeded = distToTurnaround * socPerMile;
-    const targetDepartureSoc = Math.min(95, Math.max(Math.ceil(nextSocNeeded + 25), 65));
-    const chargeNeededPercent = Math.max(0, targetDepartureSoc - safeArrivalSoc);
-
-    const effectiveKw = Math.min(station.speedKw, specs.maxChargeRateKw) * 0.85;
-    const kWhDelivered = (chargeNeededPercent / 100) * specs.batteryCapacityKwh;
-    const estimatedChargeMinutes = chargeNeededPercent > 0 
-      ? Math.max(4, Math.round((kWhDelivered / effectiveKw) * 60))
-      : 0;
-
-    totalChargeMinutes += estimatedChargeMinutes;
-
-    const stopObj: CalculatedStationStop = {
-      station,
-      stopIndex: stopCounter++,
-      legType: 'outbound',
-      distanceFromPrevMiles: legDist,
-      distanceFromOriginMiles: cumulativeDistance,
-      arrivalSoc,
-      targetDepartureSoc,
-      chargeNeededPercent,
-      estimatedChargeMinutes,
-      arrivalWarning: arrivalSoc < 15,
-      arrivalCritical: arrivalSoc <= 0,
-      stopReason: arrivalSoc <= 0
-        ? `⚠️ Range deficit: leg exceeds battery charge without intermediate stop`
-        : `Outbound recharge to reach turnaround destination`
-    };
-
-    outboundStops.push(stopObj);
-    allStops.push(stopObj);
-    currentSoc = targetDepartureSoc;
-    prevPos = station.position;
-  }
-
-  // Outbound arrival at destination (turnaround point)
-  const lastOutboundLeg = Math.max(8, getDistanceMiles(prevPos, destCoords));
-  cumulativeDistance += lastOutboundLeg;
-  const turnaroundArrivalSoc = Math.max(0, Math.round(currentSoc - (lastOutboundLeg * socPerMile)));
-  if (turnaroundArrivalSoc < 15) hasLowSocWarning = true;
-  currentSoc = turnaroundArrivalSoc;
-
+  const turnaroundArrivalSoc = outboundTelemetry.endArrivalSoc;
+  let afterDestSoc = turnaroundArrivalSoc;
   let destinationChargeAddedSoc = 0;
-  if (hasDestinationCharging) {
+  if (hasDestinationCharging && turnaroundArrivalSoc >= MIN_POINT_SOC) {
     const targetTurnaroundSoc = 90;
-    if (currentSoc < targetTurnaroundSoc) {
-      destinationChargeAddedSoc = targetTurnaroundSoc - currentSoc;
-      currentSoc = targetTurnaroundSoc;
+    if (afterDestSoc < targetTurnaroundSoc) {
+      destinationChargeAddedSoc = targetTurnaroundSoc - afterDestSoc;
+      afterDestSoc = targetTurnaroundSoc;
     }
   }
 
-  // 2. Calculate Return stops
-  prevPos = destCoords;
-  for (let i = 0; i < activeReturnStations.length; i++) {
-    const station = activeReturnStations[i];
-    const legDist = Math.max(8, getDistanceMiles(prevPos, station.position));
-    cumulativeDistance += legDist;
-    const socUsed = legDist * socPerMile;
-    const arrivalSoc = Math.round(currentSoc - socUsed);
-    const safeArrivalSoc = Math.max(0, arrivalSoc);
+  // Build validated Return telemetry
+  let returnTelemetry = buildValidatedLegStops({
+    startPos: destCoords,
+    endPos: originCoords,
+    candidateStations: candidateReturnStations,
+    startSoc: afterDestSoc,
+    endGoalSoc: safeTargetDestSoc,
+    socPerMile,
+    specs,
+    weatherAdjustment,
+    legType: 'return',
+    initialCumulativeDistance: outboundTelemetry.endCumulativeDistance,
+    initialStopIndex: outboundTelemetry.nextStopIndex
+  });
 
-    if (arrivalSoc < 15) hasLowSocWarning = true;
-    if (arrivalSoc <= 0 && criticalStopIndex === null) criticalStopIndex = stopCounter;
-
-    const distToOrigin = Math.max(8, getDistanceMiles(station.position, originCoords));
-    const nextSocNeeded = distToOrigin * socPerMile;
-    const targetDepartureSoc = Math.min(95, Math.max(Math.ceil(nextSocNeeded + safeTargetDestSoc), 60));
-    const chargeNeededPercent = Math.max(0, targetDepartureSoc - safeArrivalSoc);
-
-    const effectiveKw = Math.min(station.speedKw, specs.maxChargeRateKw) * 0.85;
-    const kWhDelivered = (chargeNeededPercent / 100) * specs.batteryCapacityKwh;
-    const estimatedChargeMinutes = chargeNeededPercent > 0 
-      ? Math.max(4, Math.round((kWhDelivered / effectiveKw) * 60))
-      : 0;
-
-    totalChargeMinutes += estimatedChargeMinutes;
-
-    const stopObj: CalculatedStationStop = {
-      station,
-      stopIndex: stopCounter++,
-      legType: 'return',
-      distanceFromPrevMiles: legDist,
-      distanceFromOriginMiles: cumulativeDistance,
-      arrivalSoc,
-      targetDepartureSoc,
-      chargeNeededPercent,
-      estimatedChargeMinutes,
-      arrivalWarning: arrivalSoc < 15,
-      arrivalCritical: arrivalSoc <= 0,
-      stopReason: arrivalSoc <= 0
-        ? `⚠️ Range deficit: leg exceeds battery charge without intermediate stop`
-        : `Return recharge to arrive back at origin with ≥${safeTargetDestSoc}% SoC`
-    };
-
-    returnStops.push(stopObj);
-    allStops.push(stopObj);
-    currentSoc = targetDepartureSoc;
-    prevPos = station.position;
+  let droppedNearHomeStopForGoal = false;
+  if (homeChargingActive && stopsPreference === 'auto' && returnTelemetry.stops.length > 0) {
+    const lastReturn = returnTelemetry.stops[returnTelemetry.stops.length - 1];
+    if (isWithin20KmOfPoint(lastReturn.station.position, originCoords)) {
+      const simReturnWithoutLast = buildValidatedLegStops({
+        startPos: destCoords,
+        endPos: originCoords,
+        candidateStations: returnTelemetry.stops.slice(0, -1).map(s => s.station),
+        startSoc: afterDestSoc,
+        endGoalSoc: safeTargetDestSoc,
+        socPerMile,
+        specs,
+        weatherAdjustment,
+        legType: 'return',
+        initialCumulativeDistance: outboundTelemetry.endCumulativeDistance,
+        initialStopIndex: outboundTelemetry.nextStopIndex
+      });
+      if (simReturnWithoutLast.lowestSocInLeg >= MIN_POINT_SOC && simReturnWithoutLast.endArrivalSoc >= MIN_POINT_SOC) {
+        returnTelemetry = simReturnWithoutLast;
+        droppedNearHomeStopForGoal = true;
+      }
+    }
   }
 
-  const finalReturnLeg = Math.max(8, getDistanceMiles(prevPos, originCoords));
-  cumulativeDistance += finalReturnLeg;
-  const returnFinalArrivalSoc = Math.max(0, Math.round(currentSoc - (finalReturnLeg * socPerMile)));
+  const allStops: CalculatedStationStop[] = [
+    ...outboundTelemetry.stops,
+    ...returnTelemetry.stops
+  ];
+  allStops.forEach((s, idx) => {
+    s.stopIndex = idx;
+  });
+
+  const totalChargeMinutes = allStops.reduce((sum, s) => sum + s.estimatedChargeMinutes, 0);
+  const totalDistanceMiles = outboundTelemetry.legTotalDistanceMiles + returnTelemetry.legTotalDistanceMiles;
+  const returnFinalArrivalSoc = returnTelemetry.endArrivalSoc;
+
+  const lowestPointSoc = Math.min(
+    safeStartingSoc,
+    outboundTelemetry.lowestSocInLeg,
+    returnTelemetry.lowestSocInLeg
+  );
+  const cannotCompleteSafely = lowestPointSoc < MIN_POINT_SOC;
+  const isDirectRoute =
+    allStops.length === 0 &&
+    !cannotCompleteSafely &&
+    (droppedNearHomeStopForGoal || returnFinalArrivalSoc >= safeTargetDestSoc);
+
+  const firstReachArrival = allStops.length > 0 ? allStops[0].arrivalSoc : turnaroundArrivalSoc;
 
   return {
     startingSoc: safeStartingSoc,
     targetDestinationSoc: safeTargetDestSoc,
     destinationArrivalSoc: turnaroundArrivalSoc,
     returnArrivalSoc: returnFinalArrivalSoc,
-    totalDistanceMiles: cumulativeDistance,
+    totalDistanceMiles: allStops.length === 0 ? totalTripDistanceMiles : totalDistanceMiles,
     totalChargeMinutes,
     stops: allStops,
-    outboundStops,
-    returnStops,
-    hasLowSocWarning: hasLowSocWarning || returnFinalArrivalSoc < 15,
-    criticalStopIndex,
-    recommendedMinStartingSoc: Math.min(100, Math.ceil((oneWayDistanceMiles * socPerMile * 0.6) + 20)),
-    isDirectRoute: allStops.length === 0,
+    outboundStops: outboundTelemetry.stops,
+    returnStops: returnTelemetry.stops,
+    hasLowSocWarning: cannotCompleteSafely || (!droppedNearHomeStopForGoal && returnFinalArrivalSoc < safeTargetDestSoc),
+    cannotCompleteSafely,
+    lowestPointSoc,
+    criticalStopIndex: outboundTelemetry.criticalStopIndex ?? returnTelemetry.criticalStopIndex,
+    recommendedMinStartingSoc: computeRecommendedMinStartingSoc(
+      safeStartingSoc,
+      lowestPointSoc,
+      firstReachArrival
+    ),
+    isDirectRoute,
     directDistanceMiles: totalTripDistanceMiles,
     directSocUsed: totalTripSocUsed,
-    directArrivalSoc,
+    directArrivalSoc: directReturnArrivalSoc,
     tripType,
     turnaroundDestinationSoc: turnaroundArrivalSoc,
     hasDestinationCharging,
     destinationChargeAddedSoc,
     stopsPreference,
     plannedStopCount: allStops.length,
-    stopsPreferenceNote: preferenceNote,
+    stopsPreferenceNote: preferenceNote || `Auto: ${allStops.length} optimal round-trip stop${allStops.length !== 1 ? 's' : ''}`,
     effectiveRangeMiles,
     consumptionPenaltyPercent,
-    rangeAdjustmentExplanation
+    rangeAdjustmentExplanation,
+    homeChargingActive,
+    droppedNearHomeStopForGoal
   };
 }
-

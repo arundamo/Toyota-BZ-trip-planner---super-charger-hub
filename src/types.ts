@@ -75,3 +75,16 @@ export interface VehicleSpecs {
 }
 
 export type DistanceUnit = 'miles' | 'km';
+
+export type WeatherAdjustmentMode = 'off' | 'auto' | 'custom';
+
+export interface WeatherAdjustmentConfig {
+  mode: WeatherAdjustmentMode;
+  customPercent: number;
+}
+
+export interface SavedHomeLocation {
+  name: string;
+  coords: LatLng | null;
+}
+

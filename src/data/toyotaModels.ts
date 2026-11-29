@@ -1,4 +1,4 @@
-import { VehicleSpecs } from '../types';
+import { VehicleSpecs, WeatherAdjustmentConfig, WeatherAdjustmentMode } from '../types';
 
 export const TOYOTA_BZ_CATALOG: VehicleSpecs[] = [
   // 1. 2026 Toyota bZ (North American Lineup - "4X" dropped from 2026 model year)
@@ -220,44 +220,149 @@ export const TOYOTA_BZ_CATALOG: VehicleSpecs[] = [
 
 export const DEFAULT_BZ_MODEL: VehicleSpecs = TOYOTA_BZ_CATALOG[0];
 
-/**
- * Calculates effective range factoring in weather conditions and cargo load.
- */
-export function getEffectiveVehicleRange(specs: VehicleSpecs): {
-  effectiveRangeMiles: number;
-  consumptionPenaltyPercent: number;
+export const DEFAULT_WEATHER_ADJUSTMENT: WeatherAdjustmentConfig = {
+  mode: 'auto',
+  customPercent: 20
+};
+
+export function isWinterSeasonMonth(date: Date = new Date()): boolean {
+  const month = date.getMonth(); // 0=Jan..11=Dec; Nov=10, Dec=11, Jan=0, Feb=1, Mar=2
+  return month >= 10 || month <= 2;
+}
+
+export function getWeatherAdjustmentDetails(
+  weatherAdjustment?: WeatherAdjustmentConfig,
+  legacyWeatherCondition?: VehicleSpecs['weatherCondition'],
+  date: Date = new Date()
+): {
+  mode: WeatherAdjustmentMode;
+  consumptionIncreasePercent: number;
+  isActive: boolean;
+  isWinterLabel: boolean;
   explanation: string;
 } {
-  let penalty = 0;
+  if (weatherAdjustment) {
+    if (weatherAdjustment.mode === 'off') {
+      return {
+        mode: 'off',
+        consumptionIncreasePercent: 0,
+        isActive: false,
+        isWinterLabel: false,
+        explanation: 'Weather adjustment off'
+      };
+    }
+
+    if (weatherAdjustment.mode === 'custom') {
+      const pct = Math.max(0, Math.min(60, Math.round(weatherAdjustment.customPercent || 0)));
+      return {
+        mode: 'custom',
+        consumptionIncreasePercent: pct,
+        isActive: pct > 0,
+        isWinterLabel: pct > 0,
+        explanation: pct > 0 ? `Custom winter/weather (+${pct}% consumption)` : 'Custom (0% adjustment)'
+      };
+    }
+
+    // 'auto' mode: +20% consumption Nov-Mar
+    const winterNow = isWinterSeasonMonth(date);
+    const pct = winterNow ? 20 : 0;
+    return {
+      mode: 'auto',
+      consumptionIncreasePercent: pct,
+      isActive: winterNow,
+      isWinterLabel: winterNow,
+      explanation: winterNow
+        ? 'Auto winter (+20% consumption, Nov–Mar)'
+        : 'Auto seasonal (0% Apr–Oct)'
+    };
+  }
+
+  // Fallback for legacy callers without explicit WeatherAdjustmentConfig
+  if (legacyWeatherCondition === 'cold') {
+    return {
+      mode: 'custom',
+      consumptionIncreasePercent: 18,
+      isActive: true,
+      isWinterLabel: true,
+      explanation: 'Cold weather (+18% consumption)'
+    };
+  }
+  if (legacyWeatherCondition === 'freezing') {
+    return {
+      mode: 'custom',
+      consumptionIncreasePercent: 35,
+      isActive: true,
+      isWinterLabel: true,
+      explanation: 'Freezing winter (+35% consumption)'
+    };
+  }
+  if (legacyWeatherCondition === 'hot') {
+    return {
+      mode: 'custom',
+      consumptionIncreasePercent: 8,
+      isActive: true,
+      isWinterLabel: false,
+      explanation: 'High heat A/C (+8% consumption)'
+    };
+  }
+
+  return {
+    mode: 'off',
+    consumptionIncreasePercent: 0,
+    isActive: false,
+    isWinterLabel: false,
+    explanation: 'Optimal conditions'
+  };
+}
+
+/**
+ * Calculates effective range factoring in weather consumption adjustment and cargo load.
+ */
+export function getEffectiveVehicleRange(
+  specs: VehicleSpecs,
+  weatherAdjustment?: WeatherAdjustmentConfig,
+  date: Date = new Date()
+): {
+  effectiveRangeMiles: number;
+  consumptionPenaltyPercent: number;
+  consumptionMultiplier: number;
+  isWinterActive: boolean;
+  explanation: string;
+} {
+  const weather = getWeatherAdjustmentDetails(weatherAdjustment, specs.weatherCondition, date);
   const reasons: string[] = [];
 
-  // Weather modifiers
-  if (specs.weatherCondition === 'cold') {
-    penalty += 15; // 15% range reduction in ~32°F / 0°C
-    reasons.push('Cold Weather (~32°F / 0°C): -15%');
-  } else if (specs.weatherCondition === 'freezing') {
-    penalty += 28; // 28% range reduction in ~0°F / -18°C
-    reasons.push('Freezing Winter (~0°F / -18°C): -28%');
-  } else if (specs.weatherCondition === 'hot') {
-    penalty += 8; // 8% range reduction for aggressive A/C in >95°F
-    reasons.push('High Heat (>95°F / 35°C A/C): -8%');
+  if (weather.isActive && weather.consumptionIncreasePercent > 0) {
+    reasons.push(weather.explanation);
   }
 
   // Cargo / Aerodynamic load modifiers
+  let cargoPenaltyPercent = 0;
   if (specs.cargoLoad === 'heavy') {
-    penalty += 6;
-    reasons.push('Full Passenger & Heavy Cargo: -6%');
+    cargoPenaltyPercent += 6;
+    reasons.push('Heavy cargo (-6% range)');
   } else if (specs.cargoLoad === 'roof_box') {
-    penalty += 18;
-    reasons.push('Roof Cargo Box / Bike Rack (Aerodynamic Drag): -18%');
+    cargoPenaltyPercent += 18;
+    reasons.push('Roof cargo box (-18% range)');
   }
 
-  const effectiveRangeMiles = Math.max(80, Math.round(specs.estimatedRangeMiles * (1 - penalty / 100)));
-  const explanation = reasons.length > 0 ? reasons.join(' | ') : 'Optimal Conditions (70°F / 21°C, standard highway load)';
+  const weatherMultiplier = 1 + weather.consumptionIncreasePercent / 100;
+  const cargoFactor = 1 - cargoPenaltyPercent / 100;
+  const effectiveRangeMiles = Math.max(
+    80,
+    Math.round((specs.estimatedRangeMiles / weatherMultiplier) * cargoFactor)
+  );
+  const totalConsumptionMultiplier =
+    effectiveRangeMiles > 0 ? specs.estimatedRangeMiles / effectiveRangeMiles : weatherMultiplier;
+  const consumptionPenaltyPercent = Math.round((totalConsumptionMultiplier - 1) * 100);
+  const explanation = reasons.length > 0 ? reasons.join(' · ') : 'Optimal conditions';
 
   return {
     effectiveRangeMiles,
-    consumptionPenaltyPercent: penalty,
+    consumptionPenaltyPercent,
+    consumptionMultiplier: totalConsumptionMultiplier,
+    isWinterActive: weather.isWinterLabel,
     explanation
   };
 }
+

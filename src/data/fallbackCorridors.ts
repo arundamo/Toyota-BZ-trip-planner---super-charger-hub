@@ -42,7 +42,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
   },
   {
     id: "ts-kitchener-on",
-    name: "Tesla Supercharger - Kitchener (Fairway)",
+    name: "Tesla Supercharger - Kitchener (Fairview Park Mall)",
     address: "2960 Kingsway Dr, Kitchener, ON N2C 1X1",
     position: { lat: 43.4215, lng: -80.4412 },
     speedKw: 250,
@@ -98,6 +98,51 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     availableStalls: 14,
     detourTimeMinutes: 3,
     costPerKwh: 0.38,
+    status: "operational"
+  },
+  {
+    id: "ts-hamilton-on",
+    name: "Tesla Supercharger - Hamilton (Stoney Creek)",
+    address: "1779 Stone Church Rd E, Stoney Creek, ON L8J 0B4",
+    position: { lat: 43.1892, lng: -79.8118 },
+    speedKw: 250,
+    chargerType: "V3 Supercharger",
+    plugAndCharge: true,
+    connectorType: "NACS",
+    totalStalls: 12,
+    availableStalls: 8,
+    detourTimeMinutes: 2,
+    costPerKwh: 0.37,
+    status: "operational"
+  },
+  {
+    id: "ts-grimsby-on",
+    name: "Tesla Supercharger - Grimsby",
+    address: "365 South Service Rd, Grimsby, ON L3M 4E8",
+    position: { lat: 43.1965, lng: -79.5892 },
+    speedKw: 250,
+    chargerType: "V3 Supercharger",
+    plugAndCharge: true,
+    connectorType: "NACS",
+    totalStalls: 12,
+    availableStalls: 9,
+    detourTimeMinutes: 1,
+    costPerKwh: 0.37,
+    status: "operational"
+  },
+  {
+    id: "ts-stcatharines-on",
+    name: "Tesla Supercharger - St. Catharines (Pen Centre)",
+    address: "221 Glendale Ave, St. Catharines, ON L2T 2K9",
+    position: { lat: 43.1362, lng: -79.2255 },
+    speedKw: 250,
+    chargerType: "V3 Supercharger",
+    plugAndCharge: true,
+    connectorType: "NACS",
+    totalStalls: 16,
+    availableStalls: 11,
+    detourTimeMinutes: 2,
+    costPerKwh: 0.37,
     status: "operational"
   },
   {
@@ -1163,7 +1208,9 @@ export const POPULAR_LOCATIONS_INDEX: LocationIndexItem[] = [
   { mainText: "Boston", secondaryText: "Massachusetts, United States", displayName: "Boston, MA, USA", lat: 42.3601, lng: -71.0589, type: "city" },
   { mainText: "Philadelphia", secondaryText: "Pennsylvania, United States", displayName: "Philadelphia, PA, USA", lat: 39.9526, lng: -75.1652, type: "city" },
   { mainText: "Detroit", secondaryText: "Michigan, United States", displayName: "Detroit, MI, USA", lat: 42.3314, lng: -83.0458, type: "city" },
-  { mainText: "Buffalo", secondaryText: "New York, United States", displayName: "Buffalo, NY, USA", lat: 42.8864, lng: -78.8784, type: "city" }
+  { mainText: "Buffalo", secondaryText: "New York, United States", displayName: "Buffalo, NY, USA", lat: 42.8864, lng: -78.8784, type: "city" },
+  { mainText: "Buffalo Airport", secondaryText: "Buffalo Niagara International Airport, NY", displayName: "Buffalo Niagara International Airport, Buffalo, NY", lat: 42.9405, lng: -78.7322, type: "poi" },
+  { mainText: "University of Guelph-Humber", secondaryText: "Toronto, Ontario, Canada", displayName: "University of Guelph-Humber, Toronto, ON", lat: 43.7280, lng: -79.6060, type: "poi" }
 ];
 
 /**

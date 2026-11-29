@@ -1,32 +1,29 @@
-import React, { useState, useEffect } from "react";
-import { 
-  Zap, 
-  Sparkles, 
-  AlertCircle, 
-  Car, 
-  ChevronDown,
-  ChevronUp,
-  BookOpen,
-  Sliders,
-  ThermometerSnowflake,
-  Sun,
-  Moon,
-  Monitor
-} from "lucide-react";
-import { ChargingStation, LatLng, VehicleSpecs, DistanceUnit } from "./types";
-import { calculateRouteChargeTelemetry, CalculatedStationStop, TripType, StopsPreference } from "./utils/routeCalculator";
-import { TOYOTA_BZ_CATALOG, DEFAULT_BZ_MODEL, getEffectiveVehicleRange } from "./data/toyotaModels";
-import { formatDistance, formatRange } from "./utils/unitConverter";
-import RouteMap from "./components/RouteMap";
+import React, { useState, useEffect, useRef } from "react";
+import { Zap, Settings, AlertCircle, ArrowLeft } from "lucide-react";
+import {
+  ChargingStation,
+  LatLng,
+  VehicleSpecs,
+  DistanceUnit,
+  WeatherAdjustmentConfig,
+  SavedHomeLocation
+} from "./types";
+import { calculateRouteChargeTelemetry, getDistanceMiles, TripType } from "./utils/routeCalculator";
+import {
+  DEFAULT_BZ_MODEL,
+  DEFAULT_WEATHER_ADJUSTMENT,
+  getEffectiveVehicleRange
+} from "./data/toyotaModels";
 import UserGuide from "./components/UserGuide";
-import VehicleStats from "./components/VehicleStats";
 import VehicleSelectorModal from "./components/VehicleSelectorModal";
-import { ElevationProfile } from "./components/ElevationProfile";
-import TripPlannerForm, { PREDEFINED_ROUTES, PredefinedRoute } from "./components/TripPlannerForm";
+import TripPlannerForm, { RecentTrip } from "./components/TripPlannerForm";
 import ItineraryResults from "./components/ItineraryResults";
+import SettingsSheet from "./components/SettingsSheet";
 import { getFallbackStations } from "./data/fallbackCorridors";
+import { detectCanadaUsBorderCrossings } from "./utils/borderUtils";
+import { buildFallbackChargingTips } from "./utils/chargingTips";
+import { formatShortPlaceName } from "./utils/placeName";
 
-// Reference city coordinates database
 const MAJOR_CITIES_COORDS: Record<string, LatLng> = {
   "waterloo, on": { lat: 43.4643, lng: -80.5204 },
   "waterloo": { lat: 43.4643, lng: -80.5204 },
@@ -53,8 +50,28 @@ const MAJOR_CITIES_COORDS: Record<string, LatLng> = {
   "seattle, wa": { lat: 47.6062, lng: -122.3321 },
   "portland, or": { lat: 45.5152, lng: -122.6784 },
   "chicago, il": { lat: 41.8781, lng: -87.6298 },
-  "detroit, mi": { lat: 42.3314, lng: -83.0458 }
+  "detroit, mi": { lat: 42.3314, lng: -83.0458 },
+  "buffalo airport": { lat: 42.9405, lng: -78.7322 },
+  "buffalo-niagara airport": { lat: 42.9405, lng: -78.7322 },
+  "buffalo niagara international airport": { lat: 42.9405, lng: -78.7322 },
+  "university of guelph-humber": { lat: 43.7280, lng: -79.6060 }
 };
+
+function doesTripEndAtHome(
+  tripType: TripType,
+  destination: string,
+  destCoords: LatLng | null,
+  savedHome: SavedHomeLocation | null
+): boolean {
+  if (tripType === 'two-way') return true;
+  if (!savedHome) return false;
+  if (destCoords && savedHome.coords) {
+    return getDistanceMiles(destCoords, savedHome.coords) <= 3;
+  }
+  const destShort = formatShortPlaceName(destination).trim().toLowerCase();
+  const homeShort = formatShortPlaceName(savedHome.name).trim().toLowerCase();
+  return Boolean(destShort && homeShort && destShort === homeShort);
+}
 
 function getCoordsForCity(cityName: string): LatLng | null {
   if (!cityName) return null;
@@ -62,21 +79,46 @@ function getCoordsForCity(cityName: string): LatLng | null {
   return MAJOR_CITIES_COORDS[key] || null;
 }
 
+function safeReadStorage<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function safeReadString(key: string, fallback: string): string {
+  try {
+    return localStorage.getItem(key) || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function safeWriteStorage(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage quota or private mode errors
+  }
+}
+
 export function App() {
-  // Navigation active tab: 'planner' or 'guide'
   const [activePage, setActivePage] = useState<'planner' | 'guide'>('planner');
 
-  // Theme Mode: 'light' | 'dark' | 'system'
+  // Theme Mode: 'light' | 'dark' | 'system' (default dark navy)
   const [themeMode, setThemeMode] = useState<'light' | 'dark' | 'system'>(() => {
-    const saved = localStorage.getItem('toyota_bz_theme_mode');
-    return (saved === 'light' || saved === 'dark' || saved === 'system') ? saved : 'system';
+    const saved = safeReadString('toyota_bz_theme_mode', 'dark');
+    return (saved === 'light' || saved === 'dark' || saved === 'system') ? saved : 'dark';
   });
 
   const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(() => {
     if (typeof window !== 'undefined' && window.matchMedia) {
       return window.matchMedia('(prefers-color-scheme: dark)').matches;
     }
-    return false;
+    return true;
   });
 
   useEffect(() => {
@@ -87,63 +129,97 @@ export function App() {
     return () => mq.removeEventListener('change', handler);
   }, []);
 
-  const resolvedTheme: 'light' | 'dark' = themeMode === 'system'
-    ? (systemPrefersDark ? 'dark' : 'light')
-    : themeMode;
+  const resolvedTheme: 'light' | 'dark' =
+    themeMode === 'system' ? (systemPrefersDark ? 'dark' : 'light') : themeMode;
 
   useEffect(() => {
     const root = document.documentElement;
     if (resolvedTheme === 'dark') {
       root.classList.add('dark');
+      root.classList.remove('light');
     } else {
       root.classList.remove('dark');
+      root.classList.add('light');
     }
   }, [resolvedTheme]);
 
   const handleSetTheme = (mode: 'light' | 'dark' | 'system') => {
     setThemeMode(mode);
-    localStorage.setItem('toyota_bz_theme_mode', mode);
+    safeWriteStorage('toyota_bz_theme_mode', mode);
   };
 
-  // Mobile Accordion state toggles
-  const [isMobileSpecsOpen, setIsMobileSpecsOpen] = useState(false);
-  const [isMobileConfigOpen, setIsMobileConfigOpen] = useState(false);
+  // Settings Sheet & Vehicle Modal
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [vehicleModalTab, setVehicleModalTab] = useState<'catalog' | 'customizer'>('catalog');
+  const [isVehicleModalOpen, setIsVehicleModalOpen] = useState(false);
 
-  // Selected Toyota bZ Vehicle Specifications
-  const [selectedVehicleSpecs, setSelectedVehicleSpecs] = useState<VehicleSpecs>(DEFAULT_BZ_MODEL);
-  const [isVehicleModalOpen, setIsVehicleModalOpen] = useState<boolean>(false);
+  // Selected Vehicle Specifications (persisted)
+  const [selectedVehicleSpecs, setSelectedVehicleSpecs] = useState<VehicleSpecs>(() => {
+    return safeReadStorage<VehicleSpecs>('toyota_bz_vehicle_specs', DEFAULT_BZ_MODEL);
+  });
 
-  // Distance Unit: 'miles' | 'km'
+  const handleSelectVehicle = (specs: VehicleSpecs) => {
+    setSelectedVehicleSpecs(specs);
+    safeWriteStorage('toyota_bz_vehicle_specs', JSON.stringify(specs));
+  };
+
+  // Weather adjustment: Off | Auto (default, +20% Nov-Mar) | Custom %
+  const [weatherAdjustment, setWeatherAdjustment] = useState<WeatherAdjustmentConfig>(() => {
+    const saved = safeReadStorage<WeatherAdjustmentConfig>(
+      'toyota_bz_weather_adjustment',
+      DEFAULT_WEATHER_ADJUSTMENT
+    );
+    if (saved && (saved.mode === 'off' || saved.mode === 'auto' || saved.mode === 'custom')) {
+      return {
+        mode: saved.mode,
+        customPercent: typeof saved.customPercent === 'number' ? saved.customPercent : 20
+      };
+    }
+    return DEFAULT_WEATHER_ADJUSTMENT;
+  });
+
+  const handleSetWeatherAdjustment = (config: WeatherAdjustmentConfig) => {
+    setWeatherAdjustment(config);
+    safeWriteStorage('toyota_bz_weather_adjustment', JSON.stringify(config));
+  };
+
+  // Distance Unit: 'km' | 'miles' (default km)
   const [distanceUnit, setDistanceUnit] = useState<DistanceUnit>(() => {
-    const saved = localStorage.getItem('toyota_bz_distance_unit');
-    return (saved === 'km' || saved === 'miles') ? saved : 'miles';
+    const saved = safeReadString('toyota_bz_distance_unit', 'km');
+    return (saved === 'km' || saved === 'miles') ? saved : 'km';
   });
 
   const handleToggleUnit = (unit: DistanceUnit) => {
     setDistanceUnit(unit);
-    localStorage.setItem('toyota_bz_distance_unit', unit);
+    safeWriteStorage('toyota_bz_distance_unit', unit);
   };
 
-  // Topographics visibility preference
-  const [showTopographics, setShowTopographics] = useState<boolean>(() => {
-    const saved = localStorage.getItem('toyota_bz_show_topographics');
-    return saved !== null ? saved === 'true' : true;
+  // Recent Trips (last 3, persisted in localStorage)
+  const [recentTrips, setRecentTrips] = useState<RecentTrip[]>(() => {
+    const saved = safeReadStorage<RecentTrip[]>('toyota_bz_recent_trips', []);
+    return Array.isArray(saved) ? saved.slice(0, 3) : [];
   });
 
-  const handleToggleTopographics = () => {
-    setShowTopographics(prev => {
-      const next = !prev;
-      localStorage.setItem('toyota_bz_show_topographics', String(next));
+  const saveRecentTrip = (trip: RecentTrip) => {
+    setRecentTrips(prev => {
+      const filtered = prev.filter(
+        t =>
+          !(
+            t.origin.trim().toLowerCase() === trip.origin.trim().toLowerCase() &&
+            t.destination.trim().toLowerCase() === trip.destination.trim().toLowerCase()
+          )
+      );
+      const next = [trip, ...filtered].slice(0, 3);
+      safeWriteStorage('toyota_bz_recent_trips', JSON.stringify(next));
       return next;
     });
   };
 
-  // Trip Configuration
+  // Trip Configuration (always auto stops)
   const [tripType, setTripType] = useState<TripType>('one-way');
   const [hasDestinationCharging, setHasDestinationCharging] = useState<boolean>(false);
-  const [stopsPreference, setStopsPreference] = useState<StopsPreference>('auto');
 
-  // Input states
+  // Inputs
   const [originInput, setOriginInput] = useState("Waterloo, ON");
   const [destInput, setDestInput] = useState("Guelph, ON");
   const [originCoords, setOriginCoords] = useState<LatLng | null>({ lat: 43.4643, lng: -80.5204 });
@@ -151,58 +227,163 @@ export function App() {
   const [origin, setOrigin] = useState("Waterloo, ON");
   const [destination, setDestination] = useState("Guelph, ON");
 
-  // State of Charge sliders
-  const [startingSoc, setStartingSoc] = useState(80);
-  const [targetDestinationSoc, setTargetDestinationSoc] = useState(50);
+  // Home charging setting (default ON) + optional saved home for one-way trips
+  const [canChargeAtHome, setCanChargeAtHome] = useState<boolean>(() => {
+    const saved = safeReadString('toyota_bz_can_charge_at_home', 'true');
+    return saved !== 'false';
+  });
 
-  // Advanced Corridor Filter toggles
+  const handleSetCanChargeAtHome = (val: boolean) => {
+    setCanChargeAtHome(val);
+    safeWriteStorage('toyota_bz_can_charge_at_home', String(val));
+  };
+
+  const [savedHome, setSavedHome] = useState<SavedHomeLocation | null>(() => {
+    const saved = safeReadStorage<SavedHomeLocation | null>('toyota_bz_saved_home', null);
+    return saved && typeof saved.name === 'string' && saved.name.trim() ? saved : null;
+  });
+
+  const handleSetSavedHome = (home: SavedHomeLocation | null) => {
+    setSavedHome(home);
+    safeWriteStorage('toyota_bz_saved_home', JSON.stringify(home));
+  };
+
+  // Battery SoC targets (Min. at home / Min. at arrival default to 15%, standard Arrive with / Back home with default to 50%)
+  const [startingSoc, setStartingSoc] = useState(80);
+  const [arriveWithGoalSoc, setArriveWithGoalSoc] = useState(50);
+  const [minAtHomeSoc, setMinAtHomeSoc] = useState(15);
+  const [minAtDestSoc, setMinAtDestSoc] = useState(15);
+
+  const formEndsAtHome = doesTripEndAtHome(tripType, destInput, destCoords, savedHome);
+  const formHomeChargingActive = canChargeAtHome && formEndsAtHome;
+  const formDestSafetyActive = tripType === 'one-way' && hasDestinationCharging && !formHomeChargingActive;
+  const activeFormGoalSoc = formHomeChargingActive
+    ? minAtHomeSoc
+    : formDestSafetyActive
+      ? minAtDestSoc
+      : arriveWithGoalSoc;
+
+  const setActiveFormGoalSoc = (val: number) => {
+    if (formHomeChargingActive) {
+      setMinAtHomeSoc(val);
+    } else if (formDestSafetyActive) {
+      setMinAtDestSoc(val);
+    } else {
+      setArriveWithGoalSoc(val);
+    }
+  };
+
+  const plannedEndsAtHome = doesTripEndAtHome(tripType, destination, destCoords, savedHome);
+  const plannedHomeChargingActive = canChargeAtHome && plannedEndsAtHome;
+  const plannedDestSafetyActive = tripType === 'one-way' && hasDestinationCharging && !plannedHomeChargingActive;
+  const activePlannedGoalSoc = plannedHomeChargingActive
+    ? minAtHomeSoc
+    : plannedDestSafetyActive
+      ? minAtDestSoc
+      : arriveWithGoalSoc;
+
+  // Advanced Corridor Filters (managed in Settings sheet)
   const [filterPnC, setFilterPnC] = useState(false);
   const [filterNacsOnly, setFilterNacsOnly] = useState(false);
-  const [minStallsAvailable, setMinStallsAvailable] = useState(1);
   const [minPowerKw, setMinPowerKw] = useState(100);
-  const [showFilters, setShowFilters] = useState(false);
 
   // Results State
   const [stations, setStations] = useState<ChargingStation[]>([]);
   const [loading, setLoading] = useState(false);
+  const [hasPlanned, setHasPlanned] = useState(false);
   const [explanation, setExplanation] = useState("");
   const [errorText, setErrorText] = useState<string | null>(null);
   const [selectedStationId, setSelectedStationId] = useState<string | null>(null);
-  const [showOptionalStations, setShowOptionalStations] = useState<boolean>(false);
 
-  // Execute initial route analysis on mount
+  const resultCardRef = useRef<HTMLDivElement>(null);
+  const tipsSnapshotKeyRef = useRef<string>("");
+
+  const buildTipsKey = (
+    orig: string,
+    dest: string,
+    socStart: number,
+    socGoal: number,
+    tType: TripType,
+    destCharge: boolean,
+    unit: DistanceUnit,
+    specsId: string,
+    weather: WeatherAdjustmentConfig,
+    homeActive: boolean,
+    pnc: boolean,
+    nacs: boolean,
+    minKw: number
+  ) =>
+    `${orig}|${dest}|${socStart}|${socGoal}|${tType}|${destCharge}|${unit}|${specsId}|${weather.mode}:${weather.customPercent}|${homeActive}|${pnc}|${nacs}|${minKw}`;
+
+  // Run initial default route calculation silently on mount without scrolling
   useEffect(() => {
-    handleRouteSearch("Waterloo, ON", "Guelph, ON", { lat: 43.4643, lng: -80.5204 }, { lat: 43.5448, lng: -80.2482 });
+    handleRouteSearch(
+      "Waterloo, ON",
+      "Guelph, ON",
+      { lat: 43.4643, lng: -80.5204 },
+      { lat: 43.5448, lng: -80.2482 },
+      false
+    );
   }, []);
 
   const handleRouteSearch = async (
-    orig: string, 
-    dest: string, 
-    origCoordsOverride?: LatLng | null, 
+    orig: string,
+    dest: string,
+    origCoordsOverride?: LatLng | null,
     destCoordsOverride?: LatLng | null,
-    overrideStartingSoc?: number,
-    overrideTargetDestSoc?: number,
-    overrideTripType?: TripType,
-    overrideHasDestCharging?: boolean,
-    overrideStopsPreference?: StopsPreference
+    userInitiated: boolean = true
   ) => {
     if (!orig || !dest) return;
     setLoading(true);
+    setHasPlanned(true);
     setErrorText(null);
     setOrigin(orig);
     setDestination(dest);
 
-    const currentStartingSoc = overrideStartingSoc !== undefined ? overrideStartingSoc : startingSoc;
-    const currentTargetDestSoc = overrideTargetDestSoc !== undefined ? overrideTargetDestSoc : targetDestinationSoc;
-    const currentTripType = overrideTripType !== undefined ? overrideTripType : tripType;
-    const currentHasDestCharging = overrideHasDestCharging !== undefined ? overrideHasDestCharging : hasDestinationCharging;
-    const currentStopsPreference = overrideStopsPreference !== undefined ? overrideStopsPreference : stopsPreference;
-
-    const resolvedOrigin = origCoordsOverride !== undefined ? origCoordsOverride : (originCoords || getCoordsForCity(orig));
-    const resolvedDest = destCoordsOverride !== undefined ? destCoordsOverride : (destCoords || getCoordsForCity(dest));
+    const resolvedOrigin =
+      origCoordsOverride !== undefined ? origCoordsOverride : (originCoords || getCoordsForCity(orig));
+    const resolvedDest =
+      destCoordsOverride !== undefined ? destCoordsOverride : (destCoords || getCoordsForCity(dest));
 
     if (resolvedOrigin) setOriginCoords(resolvedOrigin);
     if (resolvedDest) setDestCoords(resolvedDest);
+
+    if (userInitiated) {
+      saveRecentTrip({
+        origin: orig,
+        destination: dest,
+        originCoords: resolvedOrigin,
+        destCoords: resolvedDest
+      });
+      setTimeout(() => {
+        resultCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 60);
+    }
+
+    const searchEndsAtHome = doesTripEndAtHome(tripType, dest, resolvedDest, savedHome);
+    const searchHomeChargingActive = canChargeAtHome && searchEndsAtHome;
+    const searchDestSafetyActive = tripType === 'one-way' && hasDestinationCharging && !searchHomeChargingActive;
+    const searchGoalSoc = searchHomeChargingActive
+      ? minAtHomeSoc
+      : searchDestSafetyActive
+        ? minAtDestSoc
+        : arriveWithGoalSoc;
+
+    const activeKey = buildTipsKey(
+      orig,
+      dest,
+      startingSoc,
+      searchGoalSoc,
+      tripType,
+      hasDestinationCharging,
+      distanceUnit,
+      selectedVehicleSpecs.id,
+      weatherAdjustment,
+      searchHomeChargingActive,
+      filterPnC,
+      filterNacsOnly,
+      minPowerKw
+    );
 
     try {
       const response = await fetch('/api/analyze-route', {
@@ -211,13 +392,21 @@ export function App() {
         body: JSON.stringify({
           origin: orig,
           destination: dest,
+          originCoords: resolvedOrigin,
+          destCoords: resolvedDest,
           routeCoords: [resolvedOrigin, resolvedDest].filter(Boolean),
-          startingSoc: currentStartingSoc,
-          targetDestinationSoc: currentTargetDestSoc,
-          tripType: currentTripType,
-          hasDestinationCharging: currentHasDestCharging,
-          stopsPreference: currentStopsPreference,
-          vehicleSpecs: selectedVehicleSpecs
+          startingSoc,
+          targetDestinationSoc: searchGoalSoc,
+          tripType,
+          hasDestinationCharging,
+          stopsPreference: 'auto',
+          vehicleSpecs: selectedVehicleSpecs,
+          weatherAdjustment,
+          homeChargingActive: searchHomeChargingActive,
+          distanceUnit,
+          filterPnC,
+          filterNacsOnly,
+          minPowerKw
         })
       });
 
@@ -226,19 +415,21 @@ export function App() {
       }
 
       const data = await response.json();
-      setExplanation(data.explanation || "");
-      const returnedStations: ChargingStation[] = (data.stations && data.stations.length > 0)
-        ? data.stations
-        : getFallbackStations(orig, dest, resolvedOrigin, resolvedDest);
+      const returnedStations: ChargingStation[] =
+        data.stations && data.stations.length > 0
+          ? data.stations
+          : getFallbackStations(orig, dest, resolvedOrigin, resolvedDest);
       setStations(returnedStations);
 
-      let finalOrigin = data.originCoords && typeof data.originCoords.lat === 'number'
-        ? data.originCoords
-        : resolvedOrigin;
+      let finalOrigin =
+        data.originCoords && typeof data.originCoords.lat === 'number'
+          ? data.originCoords
+          : resolvedOrigin;
 
-      let finalDest = data.destCoords && typeof data.destCoords.lat === 'number'
-        ? data.destCoords
-        : resolvedDest;
+      let finalDest =
+        data.destCoords && typeof data.destCoords.lat === 'number'
+          ? data.destCoords
+          : resolvedDest;
 
       if (!finalOrigin && returnedStations.length > 0) {
         const st0 = returnedStations[0].position;
@@ -251,7 +442,10 @@ export function App() {
 
       if (!finalDest && returnedStations.length > 0) {
         const stLast = returnedStations[returnedStations.length - 1].position;
-        const stPrev = returnedStations.length > 1 ? returnedStations[returnedStations.length - 2].position : stLast;
+        const stPrev =
+          returnedStations.length > 1
+            ? returnedStations[returnedStations.length - 2].position
+            : stLast;
         finalDest = {
           lat: stLast.lat + (stLast.lat - stPrev.lat) * 0.5,
           lng: stLast.lng + (stLast.lng - stPrev.lng) * 0.5
@@ -260,12 +454,50 @@ export function App() {
 
       setOriginCoords(finalOrigin);
       setDestCoords(finalDest);
+      tipsSnapshotKeyRef.current = activeKey;
+      setExplanation(data.explanation || "");
       setErrorText(null);
-
     } catch {
       const fallbackStations = getFallbackStations(orig, dest, resolvedOrigin, resolvedDest);
       setStations(fallbackStations);
-      setExplanation(`Corridor route calculated for ${orig} ➔ ${dest}. Loaded ${fallbackStations.length} verified Tesla Supercharger stations along this route supporting Plug & Charge for your Toyota bZ.`);
+      const filteredFallback = fallbackStations.filter(s => {
+        if (filterPnC && !s.plugAndCharge) return false;
+        if (filterNacsOnly && s.connectorType !== 'NACS') return false;
+        if (s.speedKw < minPowerKw) return false;
+        return true;
+      });
+      const fallbackSummary = calculateRouteChargeTelemetry(
+        startingSoc,
+        resolvedOrigin,
+        resolvedDest,
+        filteredFallback,
+        selectedVehicleSpecs,
+        searchGoalSoc,
+        tripType,
+        hasDestinationCharging,
+        'auto',
+        weatherAdjustment,
+        searchHomeChargingActive
+      );
+      const borderInfo = detectCanadaUsBorderCrossings(
+        orig,
+        dest,
+        resolvedOrigin,
+        resolvedDest,
+        tripType
+      );
+      tipsSnapshotKeyRef.current = activeKey;
+      setExplanation(
+        buildFallbackChargingTips({
+          origin: orig,
+          destination: dest,
+          routeSummary: fallbackSummary,
+          specs: selectedVehicleSpecs,
+          distanceUnit,
+          borderInfo,
+          weatherAdjustment
+        })
+      );
       setErrorText(null);
     } finally {
       setLoading(false);
@@ -274,17 +506,17 @@ export function App() {
 
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    handleRouteSearch(originInput, destInput, originCoords, destCoords);
+    handleRouteSearch(originInput, destInput, originCoords, destCoords, true);
   };
 
-  const selectPresetCorridor = (preset: PredefinedRoute) => {
-    const pOriginCoords = getCoordsForCity(preset.origin);
-    const pDestCoords = getCoordsForCity(preset.destination);
-    setOriginInput(preset.origin);
+  const handleSelectRecentTrip = (trip: RecentTrip) => {
+    const pOriginCoords = trip.originCoords ?? getCoordsForCity(trip.origin);
+    const pDestCoords = trip.destCoords ?? getCoordsForCity(trip.destination);
+    setOriginInput(trip.origin);
     setOriginCoords(pOriginCoords);
-    setDestInput(preset.destination);
+    setDestInput(trip.destination);
     setDestCoords(pDestCoords);
-    handleRouteSearch(preset.origin, preset.destination, pOriginCoords, pDestCoords);
+    handleRouteSearch(trip.origin, trip.destination, pOriginCoords, pDestCoords, true);
   };
 
   const triggerSwap = () => {
@@ -296,456 +528,260 @@ export function App() {
     setDestCoords(tempCoords);
   };
 
-  // Filter stations based on user filter selections
+  const handleResetFilters = () => {
+    setFilterPnC(false);
+    setFilterNacsOnly(false);
+    setMinPowerKw(100);
+  };
+
+  // Filter stations
   const filteredStations = stations.filter(s => {
     if (filterPnC && !s.plugAndCharge) return false;
     if (filterNacsOnly && s.connectorType !== 'NACS') return false;
-    if (s.availableStalls < minStallsAvailable) return false;
     if (s.speedKw < minPowerKw) return false;
     return true;
   });
 
-  // Calculate telemetry
+  // Calculate telemetry (always automatic stop planning)
   const routeSummary = calculateRouteChargeTelemetry(
     startingSoc,
     originCoords,
     destCoords,
     filteredStations,
     selectedVehicleSpecs,
-    targetDestinationSoc,
+    activePlannedGoalSoc,
     tripType,
     hasDestinationCharging,
-    stopsPreference
+    'auto',
+    weatherAdjustment,
+    plannedHomeChargingActive
   );
 
-  const currentEffectiveRangeMiles = routeSummary.effectiveRangeMiles || selectedVehicleSpecs.estimatedRangeMiles;
-  const startingRangeMiles = Math.round((startingSoc / 100) * currentEffectiveRangeMiles);
-  const oneWayDistanceMiles = Math.round(routeSummary.totalDistanceMiles / (tripType === 'two-way' ? 2 : 1));
+  // Keep Charging tips numbers synchronized whenever live controls (weather, units, SoC, trip type, home charging) change
+  const currentTipsKey = buildTipsKey(
+    origin,
+    destination,
+    startingSoc,
+    activePlannedGoalSoc,
+    tripType,
+    hasDestinationCharging,
+    distanceUnit,
+    selectedVehicleSpecs.id,
+    weatherAdjustment,
+    plannedHomeChargingActive,
+    filterPnC,
+    filterNacsOnly,
+    minPowerKw
+  );
+
+  useEffect(() => {
+    if (!hasPlanned || loading || !originCoords || !destCoords) return;
+    if (tipsSnapshotKeyRef.current && tipsSnapshotKeyRef.current !== currentTipsKey) {
+      tipsSnapshotKeyRef.current = currentTipsKey;
+      const borderInfo = detectCanadaUsBorderCrossings(
+        origin,
+        destination,
+        originCoords,
+        destCoords,
+        tripType
+      );
+      setExplanation(
+        buildFallbackChargingTips({
+          origin,
+          destination,
+          routeSummary,
+          specs: selectedVehicleSpecs,
+          distanceUnit,
+          borderInfo,
+          weatherAdjustment
+        })
+      );
+    }
+  }, [
+    hasPlanned,
+    loading,
+    currentTipsKey,
+    origin,
+    destination,
+    originCoords,
+    destCoords,
+    tripType,
+    routeSummary,
+    selectedVehicleSpecs,
+    distanceUnit,
+    weatherAdjustment
+  ]);
+
+  const effectiveRangeInfo = getEffectiveVehicleRange(selectedVehicleSpecs, weatherAdjustment);
+  const startingRangeMiles = Math.round((startingSoc / 100) * effectiveRangeInfo.effectiveRangeMiles);
 
   return (
-    <div className="flex flex-col min-h-screen bg-[#F8FAFC] dark:bg-[#04060b] text-slate-900 dark:text-slate-100 font-sans transition-colors duration-200">
-      
-      {/* 1. Header Bar with Theme Toggle & Unit Switcher */}
-      <header className="h-[70px] shrink-0 bg-white/80 dark:bg-slate-950/80 backdrop-blur-md border-b border-slate-200 dark:border-slate-800/80 px-4 sm:px-6 flex items-center justify-between z-40 relative transition-colors">
-        <div className="flex items-center space-x-3">
-          <div className="bg-cyan-500/10 p-2 rounded-xl border border-cyan-500/25">
-            <Zap className="h-5 w-5 text-cyan-500 dark:text-cyan-400 fill-cyan-500/20 dark:fill-cyan-400/20" />
-          </div>
-          <div>
-            <h1 className="text-sm sm:text-base font-extrabold tracking-tight text-slate-900 dark:text-white uppercase font-sans">
-              Toyota bZ Supercharge <span className="text-cyan-600 dark:text-cyan-400">Hub</span>
-            </h1>
-            <p className="text-[10px] sm:text-[11px] font-mono text-cyan-600 dark:text-cyan-400/80">
-              Smart NACS Route & Battery Destination Planner
-            </p>
-          </div>
-        </div>
-
-        {/* Center/Right Navigation Tabs, Unit Selector & Theme Controller */}
-        <div className="flex items-center space-x-2 sm:space-x-3">
-          {/* Theme Toggle Controller (Light / Dark / System Auto) */}
-          <div className="inline-flex items-center rounded-xl bg-slate-100 dark:bg-slate-900/90 p-1 border border-slate-200 dark:border-slate-800" title="Switch Theme (Light / Dark / System Auto)">
-            <button
-              type="button"
-              onClick={() => handleSetTheme('light')}
-              className={`p-1.5 rounded-lg text-xs font-mono font-bold transition-all cursor-pointer flex items-center gap-1 ${
-                themeMode === 'light'
-                  ? 'bg-white text-amber-600 shadow-sm font-extrabold border border-slate-200'
-                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-              }`}
-              title="Light Mode"
-            >
-              <Sun className="h-3.5 w-3.5 text-amber-500" />
-              <span className="hidden md:inline text-[10px]">Light</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSetTheme('dark')}
-              className={`p-1.5 rounded-lg text-xs font-mono font-bold transition-all cursor-pointer flex items-center gap-1 ${
-                themeMode === 'dark'
-                  ? 'bg-slate-800 text-cyan-300 shadow-sm font-extrabold border border-slate-700'
-                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-              }`}
-              title="Dark Mode"
-            >
-              <Moon className="h-3.5 w-3.5 text-cyan-400" />
-              <span className="hidden md:inline text-[10px]">Dark</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSetTheme('system')}
-              className={`p-1.5 rounded-lg text-xs font-mono font-bold transition-all cursor-pointer flex items-center gap-1 ${
-                themeMode === 'system'
-                  ? 'bg-cyan-500 text-slate-950 shadow-sm font-extrabold'
-                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-              }`}
-              title="System Default (Auto)"
-            >
-              <Monitor className="h-3.5 w-3.5" />
-              <span className="hidden md:inline text-[10px]">Auto</span>
-            </button>
+    <div className="min-h-screen bg-[#F8FAFC] dark:bg-[#060a14] text-slate-900 dark:text-slate-100 font-sans text-[15px] transition-colors">
+      {/* 1. Single-Line Header (never wraps) */}
+      <header className="sticky top-0 z-40 bg-white/95 dark:bg-[#060a14]/95 backdrop-blur-xs border-b border-slate-200 dark:border-slate-800">
+        <div className="max-w-xl mx-auto px-4 h-14 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 min-w-0">
+            <Zap className="w-5 h-5 text-cyan-500 shrink-0" />
+            <span className="text-[18px] font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap truncate">
+              bZ planner
+            </span>
           </div>
 
-          {/* Unit Toggle Switcher Pill (Miles ⇄ KM) */}
-          <div className="inline-flex items-center rounded-xl bg-slate-100 dark:bg-slate-900/90 p-1 border border-slate-200 dark:border-slate-800" title="Toggle Distance Unit (Miles / Kilometers)">
-            <button
-              type="button"
-              onClick={() => handleToggleUnit('miles')}
-              className={`px-2.5 py-1 rounded-lg text-xs font-mono font-bold transition-all cursor-pointer ${
-                distanceUnit === 'miles'
-                  ? 'bg-cyan-500 text-slate-950 shadow-sm font-extrabold'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-              }`}
-            >
-              MILES
-            </button>
-            <button
-              type="button"
-              onClick={() => handleToggleUnit('km')}
-              className={`px-2.5 py-1 rounded-lg text-xs font-mono font-bold transition-all cursor-pointer ${
-                distanceUnit === 'km'
-                  ? 'bg-cyan-500 text-slate-950 shadow-sm font-extrabold'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-              }`}
-            >
-              KM
-            </button>
-          </div>
-
-          {/* Top Page Switcher Tabs */}
-          <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-900/90 p-1 border border-slate-200 dark:border-slate-800">
-            <button
-              onClick={() => setActivePage('planner')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center space-x-1.5 cursor-pointer ${
-                activePage === 'planner'
-                  ? 'bg-cyan-500 text-slate-950 shadow-md font-extrabold'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-              }`}
-            >
-              <Zap className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Route Planner</span>
-            </button>
-            <button
-              onClick={() => setActivePage('guide')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center space-x-1.5 cursor-pointer ${
-                activePage === 'guide'
-                  ? 'bg-cyan-500 text-slate-950 shadow-md font-extrabold'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-              }`}
-            >
-              <BookOpen className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">User Guide</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => setIsSettingsOpen(true)}
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70 transition-colors cursor-pointer shrink-0"
+            aria-label="Open settings"
+            title="Settings"
+          >
+            <Settings className="w-5 h-5" />
+          </button>
         </div>
       </header>
 
-      {/* 2. Main Content Container */}
-      <main className="flex-1 max-w-7xl w-full mx-auto p-3 sm:p-5">
+      {/* 2. Single-Column Content */}
+      <main className="max-w-xl mx-auto p-4 space-y-3">
         {activePage === 'guide' ? (
-          <UserGuide
-            specs={selectedVehicleSpecs}
-            unit={distanceUnit}
-            onToggleUnit={handleToggleUnit}
-            onNavigateToPlanner={(preset) => {
-              setActivePage('planner');
-              if (preset) {
-                const pOriginCoords = getCoordsForCity(preset.origin);
-                const pDestCoords = getCoordsForCity(preset.destination);
-                setOriginInput(preset.origin);
-                setOriginCoords(pOriginCoords);
-                setDestInput(preset.destination);
-                setDestCoords(pDestCoords);
-                handleRouteSearch(preset.origin, preset.destination, pOriginCoords, pDestCoords);
-              }
-            }}
-          />
-        ) : (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5 items-start">
-            
-            {/* LEFT COLUMN: Inputs & Controls (5 cols on lg) */}
-            <div className="lg:col-span-5 space-y-3.5">
-              
-              {/* Consolidated Vehicle Specifications Badge Strip */}
-              <div className="bg-white dark:bg-[#0b101e] border border-slate-200 dark:border-slate-800 rounded-2xl p-3 shadow-sm dark:shadow-md transition-colors">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center space-x-2.5 min-w-0">
-                    <div className="w-8 h-8 rounded-xl bg-cyan-50 dark:bg-cyan-500/10 border border-cyan-200 dark:border-cyan-500/25 flex items-center justify-center text-cyan-600 dark:text-cyan-400 shrink-0">
-                      <Car className="w-4 h-4" />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        <span className="text-[11px] font-mono font-bold uppercase tracking-wider text-cyan-700 dark:text-cyan-300 bg-cyan-50 dark:bg-cyan-950/80 px-2 py-0.5 rounded border border-cyan-200 dark:border-cyan-800/40 truncate">
-                          Toyota {selectedVehicleSpecs.model}
-                        </span>
-                        <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 truncate">
-                          {selectedVehicleSpecs.trim}
-                        </span>
-                        {selectedVehicleSpecs.nacsNative ? (
-                          <span className="text-[9px] font-mono font-bold bg-cyan-100 dark:bg-cyan-950 text-cyan-800 dark:text-cyan-300 border border-cyan-300 dark:border-cyan-800/40 px-1.5 py-0.5 rounded shrink-0">
-                            NACS Native
-                          </span>
-                        ) : (
-                          <span className="text-[9px] font-mono font-bold bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-800/40 px-1.5 py-0.5 rounded shrink-0">
-                            CCS1 + Adapter
-                          </span>
-                        )}
-                        {selectedVehicleSpecs.isCustom && (
-                          <span className="text-[9px] font-mono font-bold bg-amber-100 dark:bg-amber-950/80 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-800/40 px-1.5 py-0.5 rounded shrink-0">
-                            Custom
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  </div>
+          <div className="space-y-3">
+            <button
+              type="button"
+              onClick={() => setActivePage('planner')}
+              className="min-h-[44px] px-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0c1322] text-[14px] font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-2 cursor-pointer"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              <span>Back to planner</span>
+            </button>
 
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => setIsVehicleModalOpen(true)}
-                      className="px-2.5 py-1.5 rounded-xl bg-cyan-50 dark:bg-cyan-500/10 hover:bg-cyan-100 dark:hover:bg-cyan-500/20 border border-cyan-200 dark:border-cyan-500/30 text-cyan-700 dark:text-cyan-300 hover:text-cyan-900 dark:hover:text-white text-[11px] font-mono font-bold flex items-center space-x-1 transition-all cursor-pointer shadow-sm"
-                      title="Switch / Customize Toyota bZ Model"
-                    >
-                      <Sliders className="w-3 h-3" />
-                      <span>Switch</span>
-                    </button>
-
-                    {/* Mobile Accordion Toggle for Specs */}
-                    <button
-                      type="button"
-                      onClick={() => setIsMobileSpecsOpen(!isMobileSpecsOpen)}
-                      className="sm:hidden p-1.5 rounded-xl text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white transition-colors"
-                      title="Toggle specification details"
-                    >
-                      {isMobileSpecsOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </div>
-
-                {/* Horizontal badge strip */}
-                <div className={`mt-2 pt-2 border-t border-slate-100 dark:border-slate-800/80 flex items-center gap-1.5 sm:gap-2 flex-wrap text-[11px] font-mono text-slate-600 dark:text-slate-400 ${
-                  isMobileSpecsOpen ? 'flex' : 'hidden sm:flex'
-                }`}>
-                  <span className="bg-slate-100 dark:bg-slate-900 px-2 py-0.5 rounded border border-slate-200 dark:border-slate-800">
-                    Pack: <strong className="text-slate-900 dark:text-white">{selectedVehicleSpecs.batteryCapacityKwh} kWh</strong>
-                  </span>
-                  <span className="bg-slate-100 dark:bg-slate-900 px-2 py-0.5 rounded border border-slate-200 dark:border-slate-800">
-                    Max DC: <strong className="text-emerald-700 dark:text-emerald-400">{selectedVehicleSpecs.maxChargeRateKw} kW</strong>
-                  </span>
-                  <span className="bg-slate-100 dark:bg-slate-900 px-2 py-0.5 rounded border border-slate-200 dark:border-slate-800">
-                    EPA: <strong className="text-cyan-700 dark:text-cyan-300">{formatRange(selectedVehicleSpecs.estimatedRangeMiles, distanceUnit)}</strong>
-                  </span>
-                  <span className="bg-slate-100 dark:bg-slate-900 px-2 py-0.5 rounded border border-slate-200 dark:border-slate-800">
-                    Drive: <strong className="text-purple-700 dark:text-purple-300">{selectedVehicleSpecs.drivetrain}</strong>
-                  </span>
-                  {routeSummary.consumptionPenaltyPercent > 0 && (
-                    <span className="bg-amber-50 dark:bg-amber-500/10 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-500/30 px-2 py-0.5 rounded flex items-center gap-1 font-bold">
-                      <ThermometerSnowflake className="w-3 h-3 text-amber-600 dark:text-amber-400" />
-                      Eff: {formatRange(routeSummary.effectiveRangeMiles, distanceUnit)} (-{routeSummary.consumptionPenaltyPercent}%)
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              {/* Form Card */}
-              <TripPlannerForm
-                originInput={originInput}
-                destInput={destInput}
-                setOriginInput={setOriginInput}
-                setDestInput={setDestInput}
-                originCoords={originCoords}
-                destCoords={destCoords}
-                setOriginCoords={setOriginCoords}
-                setDestCoords={setDestCoords}
-                triggerSwap={triggerSwap}
-                handleFormSubmit={handleFormSubmit}
-                loading={loading}
-                tripType={tripType}
-                setTripType={setTripType}
-                hasDestinationCharging={hasDestinationCharging}
-                setHasDestinationCharging={setHasDestinationCharging}
-                stopsPreference={stopsPreference}
-                setStopsPreference={setStopsPreference}
-                startingSoc={startingSoc}
-                setStartingSoc={setStartingSoc}
-                targetDestinationSoc={targetDestinationSoc}
-                setTargetDestinationSoc={setTargetDestinationSoc}
-                startingRangeMiles={startingRangeMiles}
-                distanceUnit={distanceUnit}
-                showFilters={showFilters}
-                setShowFilters={setShowFilters}
-                filterPnC={filterPnC}
-                setFilterPnC={setFilterPnC}
-                filterNacsOnly={filterNacsOnly}
-                setFilterNacsOnly={setFilterNacsOnly}
-                minStallsAvailable={minStallsAvailable}
-                setMinStallsAvailable={setMinStallsAvailable}
-                minPowerKw={minPowerKw}
-                setMinPowerKw={setMinPowerKw}
-                origin={origin}
-                destination={destination}
-                selectPresetCorridor={selectPresetCorridor}
-                isMobileConfigOpen={isMobileConfigOpen}
-                setIsMobileConfigOpen={setIsMobileConfigOpen}
-              />
-
-              {/* Error feedback if any */}
-              {errorText && (
-                <div className="bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-500/20 rounded-2xl p-3 flex items-start space-x-2 text-xs text-red-800 dark:text-red-300">
-                  <AlertCircle className="w-4 h-4 mt-0.5 shrink-0 text-red-600 dark:text-red-400" />
-                  <span>{errorText}</span>
-                </div>
-              )}
-
-              {/* Vehicle Stats Architecture on Desktop */}
-              <div className="hidden lg:block">
-                <VehicleStats
-                  specs={selectedVehicleSpecs}
-                  unit={distanceUnit}
-                  onToggleUnit={handleToggleUnit}
-                  onOpenSelector={() => setIsVehicleModalOpen(true)}
-                />
-              </div>
-
-            </div>
-
-            {/* RIGHT COLUMN: Route Map & Itinerary Results (7 cols on lg, sticky on desktop) */}
-            <div className="lg:col-span-7 space-y-4 lg:sticky lg:top-4 self-start">
-              
-              {/* Interactive Route Map (Prominently anchored at the top of the sticky column) */}
-              <RouteMap
-                originName={origin || originInput || "Origin"}
-                destinationName={destination || destInput || "Destination"}
-                originCoords={originCoords}
-                destCoords={destCoords}
-                allCorridorStations={filteredStations}
-                calculatedStops={routeSummary.stops}
-                isDirectRoute={routeSummary.isDirectRoute}
-                targetDestinationSoc={targetDestinationSoc}
-                selectedStationId={selectedStationId}
-                onSelectStation={setSelectedStationId}
-                tripType={tripType}
-                returnArrivalSoc={routeSummary.returnArrivalSoc}
-                unit={distanceUnit}
-                theme={resolvedTheme}
-                showTopographics={showTopographics}
-                onToggleTopographics={handleToggleTopographics}
-                isInitialPlanningState={!originCoords || !destCoords || !origin || !destination}
-                onSelectPresetRoute={(preset) => {
+            <UserGuide
+              specs={selectedVehicleSpecs}
+              unit={distanceUnit}
+              onToggleUnit={handleToggleUnit}
+              onNavigateToPlanner={(preset) => {
+                setActivePage('planner');
+                if (preset) {
                   const pOriginCoords = getCoordsForCity(preset.origin);
                   const pDestCoords = getCoordsForCity(preset.destination);
                   setOriginInput(preset.origin);
                   setOriginCoords(pOriginCoords);
                   setDestInput(preset.destination);
                   setDestCoords(pDestCoords);
-                  handleRouteSearch(preset.origin, preset.destination, pOriginCoords, pDestCoords);
-                }}
-              />
+                  handleRouteSearch(preset.origin, preset.destination, pOriginCoords, pDestCoords, true);
+                }
+              }}
+            />
+          </div>
+        ) : (
+          <>
+            {/* Trip Card */}
+            <TripPlannerForm
+              originInput={originInput}
+              destInput={destInput}
+              setOriginInput={setOriginInput}
+              setDestInput={setDestInput}
+              originCoords={originCoords}
+              destCoords={destCoords}
+              setOriginCoords={setOriginCoords}
+              setDestCoords={setDestCoords}
+              triggerSwap={triggerSwap}
+              handleFormSubmit={handleFormSubmit}
+              loading={loading}
+              tripType={tripType}
+              setTripType={setTripType}
+              hasDestinationCharging={hasDestinationCharging}
+              setHasDestinationCharging={setHasDestinationCharging}
+              startingSoc={startingSoc}
+              setStartingSoc={setStartingSoc}
+              targetDestinationSoc={activeFormGoalSoc}
+              setTargetDestinationSoc={setActiveFormGoalSoc}
+              startingRangeMiles={startingRangeMiles}
+              isWinterActive={effectiveRangeInfo.isWinterActive}
+              homeChargingActive={formHomeChargingActive}
+              destChargingSafetyActive={formDestSafetyActive}
+              distanceUnit={distanceUnit}
+              recentTrips={recentTrips}
+              onSelectRecentTrip={handleSelectRecentTrip}
+            />
 
-              {/* Gemini AI Route Intelligence Advisory */}
-              {explanation && !loading && (
-                <article className="bg-cyan-50/70 dark:bg-[#0b1427]/60 border border-cyan-300 dark:border-cyan-500/20 rounded-2xl p-3.5 font-sans relative overflow-hidden flex flex-col sm:flex-row sm:items-start space-y-2 sm:space-y-0 sm:space-x-3 shadow-sm">
-                  <div className="bg-cyan-100 dark:bg-cyan-500/10 p-2 rounded-xl text-cyan-700 dark:text-cyan-400 border border-cyan-300 dark:border-cyan-500/20 shrink-0 w-fit">
-                    <Sparkles className="h-4 w-4 fill-cyan-500/20 animate-pulse text-cyan-600 dark:text-cyan-400" />
-                  </div>
-                  <div className="space-y-0.5">
-                    <div className="flex items-center space-x-2">
-                      <span className="text-[10px] font-mono font-bold text-cyan-800 dark:text-cyan-400 uppercase tracking-widest leading-none">
-                        Gemini AI EV Route Intelligence
-                      </span>
-                      {tripType === 'two-way' && (
-                        <span className="bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-500/30 text-[9px] font-mono px-1.5 py-0.2 rounded-full font-bold">
-                          Round Trip
-                        </span>
-                      )}
-                    </div>
-                    <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed font-sans mt-0.5">
-                      {explanation}
-                    </p>
-                  </div>
-                </article>
-              )}
+            {errorText && (
+              <div className="bg-red-500/10 border border-red-500/30 rounded-xl p-3 flex items-start gap-2 text-[13px] text-red-700 dark:text-red-300">
+                <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
+                <span>{errorText}</span>
+              </div>
+            )}
 
-              {/* Itinerary Results Table & Telemetry HUD */}
-              <ItineraryResults
-                origin={origin}
-                destination={destination}
-                tripType={tripType}
-                stopsPreference={stopsPreference}
-                routeSummary={routeSummary}
-                loading={loading}
-                startingSoc={startingSoc}
-                startingRangeMiles={startingRangeMiles}
-                oneWayDistanceMiles={oneWayDistanceMiles}
-                distanceUnit={distanceUnit}
-                targetDestinationSoc={targetDestinationSoc}
-                setTargetDestinationSoc={setTargetDestinationSoc}
-                showTopographics={showTopographics}
-                onToggleTopographics={handleToggleTopographics}
-                filteredStations={filteredStations}
-                allStations={stations}
-                onStopsPreferenceChange={setStopsPreference}
-                selectedStationId={selectedStationId}
-                onSelectStation={setSelectedStationId}
-                showOptionalStations={showOptionalStations}
-                setShowOptionalStations={setShowOptionalStations}
-                onResetFilters={() => {
-                  setFilterPnC(false);
-                  setFilterNacsOnly(false);
-                  setMinStallsAvailable(1);
-                  setMinPowerKw(100);
-                }}
-              />
-
-              {/* Elevation Profile (Topographics) */}
-              {(origin || originInput) && (destination || destInput) && routeSummary.totalDistanceMiles > 0 && (
-                <ElevationProfile
-                  originName={origin || originInput}
-                  destinationName={destination || destInput}
+            {/* Result Card */}
+            {hasPlanned && (
+              <div ref={resultCardRef} className="scroll-mt-16">
+                <ItineraryResults
+                  origin={origin}
+                  destination={destination}
                   originCoords={originCoords}
                   destCoords={destCoords}
-                  totalDistanceMiles={routeSummary.totalDistanceMiles}
-                  calculatedStops={routeSummary.stops}
-                  specs={selectedVehicleSpecs}
-                  startingSoc={startingSoc}
                   tripType={tripType}
-                  unit={distanceUnit}
-                  isVisible={showTopographics}
-                  onToggleVisibility={handleToggleTopographics}
-                />
-              )}
-
-              {/* Mobile specs card at the bottom */}
-              <div className="lg:hidden">
-                <VehicleStats
+                  routeSummary={routeSummary}
+                  loading={loading}
+                  startingSoc={startingSoc}
+                  distanceUnit={distanceUnit}
+                  targetDestinationSoc={activePlannedGoalSoc}
+                  filteredStations={filteredStations}
+                  allStations={stations}
+                  selectedStationId={selectedStationId}
+                  onSelectStation={setSelectedStationId}
+                  onResetFilters={handleResetFilters}
                   specs={selectedVehicleSpecs}
-                  unit={distanceUnit}
-                  onToggleUnit={handleToggleUnit}
-                  onOpenSelector={() => setIsVehicleModalOpen(true)}
+                  weatherAdjustment={weatherAdjustment}
+                  explanation={explanation}
+                  theme={resolvedTheme}
                 />
               </div>
-
-            </div>
-
-          </div>
+            )}
+          </>
         )}
       </main>
 
-      {/* Toyota bZ Model Selection & Custom Tuning Modal */}
+      {/* Settings Sheet */}
+      <SettingsSheet
+        isOpen={isSettingsOpen}
+        onClose={() => setIsSettingsOpen(false)}
+        specs={selectedVehicleSpecs}
+        onOpenVehicleModal={(tab = 'catalog') => {
+          setVehicleModalTab(tab);
+          setIsSettingsOpen(false);
+          setIsVehicleModalOpen(true);
+        }}
+        distanceUnit={distanceUnit}
+        onToggleUnit={handleToggleUnit}
+        themeMode={themeMode}
+        onSetTheme={handleSetTheme}
+        weatherAdjustment={weatherAdjustment}
+        onSetWeatherAdjustment={handleSetWeatherAdjustment}
+        canChargeAtHome={canChargeAtHome}
+        onSetCanChargeAtHome={handleSetCanChargeAtHome}
+        savedHome={savedHome}
+        onSetSavedHome={handleSetSavedHome}
+        filterPnC={filterPnC}
+        setFilterPnC={setFilterPnC}
+        filterNacsOnly={filterNacsOnly}
+        setFilterNacsOnly={setFilterNacsOnly}
+        minPowerKw={minPowerKw}
+        setMinPowerKw={setMinPowerKw}
+        onResetFilters={handleResetFilters}
+        onOpenUserGuide={() => setActivePage('guide')}
+      />
+
+      {/* Vehicle Selector & Customizer Modal */}
       {isVehicleModalOpen && (
         <VehicleSelectorModal
           currentSpecs={selectedVehicleSpecs}
           unit={distanceUnit}
-          onToggleUnit={handleToggleUnit}
-          onSelectVehicle={(specs) => {
-            setSelectedVehicleSpecs(specs);
-          }}
+          initialTab={vehicleModalTab}
+          onSelectVehicle={handleSelectVehicle}
           onClose={() => setIsVehicleModalOpen(false)}
         />
       )}
-
     </div>
   );
 }
 
 export default App;
+
