@@ -2,7 +2,7 @@ import { DistanceUnit, VehicleSpecs, WeatherAdjustmentConfig } from '../types';
 import { RouteChargeSummary } from './routeCalculator';
 import { formatDistance } from './unitConverter';
 import { BorderCrossingInfo } from './borderUtils';
-import { getWeatherAdjustmentDetails } from '../data/toyotaModels';
+import { getWeatherAdjustmentDetails, getDrivingModeLabel } from '../data/toyotaModels';
 
 export function buildFallbackChargingTips(params: {
   origin: string;
@@ -29,6 +29,12 @@ export function buildFallbackChargingTips(params: {
       : routeSummary.destinationArrivalSoc;
 
   const weatherDetails = getWeatherAdjustmentDetails(weatherAdjustment, specs.weatherCondition);
+  const usingCarEstimate = Boolean(
+    routeSummary.usingCarRangeEstimate && routeSummary.carRangeConsumptionKwhPer100Km
+  );
+  const carDrivingLabel = routeSummary.carRangeDrivingMode
+    ? getDrivingModeLabel(routeSummary.carRangeDrivingMode)
+    : 'Mixed (+5%)';
   const sentences: string[] = [];
 
   if (routeSummary.stops.length === 0) {
@@ -50,9 +56,15 @@ export function buildFallbackChargingTips(params: {
   if (routeSummary.stops.length > 0) {
     const firstStop = routeSummary.stops[0];
     const cappedKw = Math.min(firstStop.station.speedKw, specs.maxChargeRateKw);
-    sentences.push(
-      `Precondition the battery before arriving at ${firstStop.station.name} for peak DC speeds up to ${cappedKw} kW${firstStop.station.plugAndCharge ? ' using Plug and Charge' : ' via the Tesla app'}.`
-    );
+    if (usingCarEstimate && borderInfo.crossesBorder) {
+      sentences.push(
+        `Precondition before ${firstStop.station.name} for speeds up to ${cappedKw} kW${firstStop.station.plugAndCharge ? ' (Plug and Charge)' : ' (Tesla app)'}, and allow ~30 min per Canada–US border crossing.`
+      );
+    } else {
+      sentences.push(
+        `Precondition the battery before arriving at ${firstStop.station.name} for peak DC speeds up to ${cappedKw} kW${firstStop.station.plugAndCharge ? ' using Plug and Charge' : ' via the Tesla app'}.`
+      );
+    }
   } else if (routeSummary.homeChargingActive) {
     sentences.push(
       `You'll get home at ${finalSoc}% without needing a public charging stop, so you can plug in at home.`
@@ -61,17 +73,21 @@ export function buildFallbackChargingTips(params: {
     sentences.push(
       `You'll arrive at ${finalSoc}% without needing a public charging stop, so you can charge at your destination.`
     );
-  } else if (weatherDetails.isActive) {
+  } else if (!usingCarEstimate && weatherDetails.isActive) {
     sentences.push(
       `Cold-weather adjustment (+${weatherDetails.consumptionIncreasePercent}% consumption) is factored into your arrival estimate, so preheating while plugged in helps preserve range.`
     );
-  } else {
+  } else if (!usingCarEstimate) {
     sentences.push(
       `Keep highway speeds steady to match the ${finalSoc}% arrival estimate without needing a detour.`
     );
   }
 
-  if (borderInfo.crossesBorder && weatherDetails.isActive) {
+  if (usingCarEstimate) {
+    sentences.push(
+      `Energy use is based on your car's range estimate (${routeSummary.carRangeConsumptionKwhPer100Km} kWh/100km, ${carDrivingLabel}) without extra weather adjustment.`
+    );
+  } else if (borderInfo.crossesBorder && weatherDetails.isActive) {
     sentences.push(
       `Allow about 30 min per Canada–US border crossing (wait times vary) and account for +${weatherDetails.consumptionIncreasePercent}% cold-weather consumption.`
     );

@@ -1,5 +1,12 @@
-import { ChargingStation, LatLng, VehicleSpecs, WeatherAdjustmentConfig } from '../types';
-import { getEffectiveVehicleRange, getWeatherAdjustmentDetails } from '../data/toyotaModels';
+import {
+  ChargingStation,
+  LatLng,
+  VehicleSpecs,
+  WeatherAdjustmentConfig,
+  CarRangeEstimateInput,
+  RecentDrivingMode
+} from '../types';
+import { getEffectiveConsumptionAndRange, getWeatherAdjustmentDetails } from '../data/toyotaModels';
 
 export type TripType = 'one-way' | 'two-way';
 export type StopsPreference = 'auto' | number;
@@ -58,6 +65,9 @@ export interface RouteChargeSummary {
   homeChargingActive?: boolean;
   droppedNearHomeStopForGoal?: boolean;
   droppedNearDestStopForGoal?: boolean;
+  usingCarRangeEstimate?: boolean;
+  carRangeConsumptionKwhPer100Km?: number | null;
+  carRangeDrivingMode?: RecentDrivingMode;
 }
 
 // Haversine formula for distance in miles between coordinates
@@ -726,13 +736,28 @@ export function calculateRouteChargeTelemetry(
   hasDestinationCharging: boolean = false,
   stopsPreference: StopsPreference = 'auto',
   weatherAdjustment?: WeatherAdjustmentConfig,
-  homeChargingActive: boolean = false
+  homeChargingActive: boolean = false,
+  carRangeEstimate?: CarRangeEstimateInput | null
 ): RouteChargeSummary {
   const safeStartingSoc = Math.min(100, Math.max(5, startingSoc));
   const safeTargetDestSoc = Math.min(95, Math.max(10, targetDestinationSoc));
 
-  const { effectiveRangeMiles, consumptionPenaltyPercent, explanation: rangeAdjustmentExplanation } =
-    getEffectiveVehicleRange(specs, weatherAdjustment);
+  const {
+    effectiveRangeMiles,
+    consumptionPenaltyPercent,
+    explanation: rangeAdjustmentExplanation,
+    usingCarRangeEstimate,
+    carRangeEvaluation
+  } = getEffectiveConsumptionAndRange(
+    specs,
+    safeStartingSoc,
+    weatherAdjustment,
+    carRangeEstimate
+  );
+  const carRangeConsumptionKwhPer100Km = usingCarRangeEstimate
+    ? carRangeEvaluation.roundedKwhPer100Km
+    : null;
+  const carRangeDrivingMode = usingCarRangeEstimate ? carRangeEvaluation.drivingMode : undefined;
   const socPerMile = 100 / Math.max(50, effectiveRangeMiles);
 
   if (!originCoords || !destCoords) {
@@ -765,7 +790,10 @@ export function calculateRouteChargeTelemetry(
       rangeAdjustmentExplanation,
       homeChargingActive,
       droppedNearHomeStopForGoal: false,
-      droppedNearDestStopForGoal: false
+      droppedNearDestStopForGoal: false,
+      usingCarRangeEstimate,
+      carRangeConsumptionKwhPer100Km,
+      carRangeDrivingMode
     };
   }
 
@@ -868,7 +896,10 @@ export function calculateRouteChargeTelemetry(
         rangeAdjustmentExplanation,
         homeChargingActive,
         droppedNearHomeStopForGoal,
-        droppedNearDestStopForGoal
+        droppedNearDestStopForGoal,
+        usingCarRangeEstimate,
+        carRangeConsumptionKwhPer100Km,
+        carRangeDrivingMode
       };
     }
 
@@ -908,7 +939,10 @@ export function calculateRouteChargeTelemetry(
       rangeAdjustmentExplanation,
       homeChargingActive,
       droppedNearHomeStopForGoal,
-      droppedNearDestStopForGoal
+      droppedNearDestStopForGoal,
+      usingCarRangeEstimate,
+      carRangeConsumptionKwhPer100Km,
+      carRangeDrivingMode
     };
   }
 
@@ -977,7 +1011,10 @@ export function calculateRouteChargeTelemetry(
       consumptionPenaltyPercent,
       rangeAdjustmentExplanation,
       homeChargingActive,
-      droppedNearHomeStopForGoal: false
+      droppedNearHomeStopForGoal: false,
+      usingCarRangeEstimate,
+      carRangeConsumptionKwhPer100Km,
+      carRangeDrivingMode
     };
   }
 
@@ -1334,6 +1371,9 @@ export function calculateRouteChargeTelemetry(
     consumptionPenaltyPercent,
     rangeAdjustmentExplanation,
     homeChargingActive,
-    droppedNearHomeStopForGoal
+    droppedNearHomeStopForGoal,
+    usingCarRangeEstimate,
+    carRangeConsumptionKwhPer100Km,
+    carRangeDrivingMode
   };
 }

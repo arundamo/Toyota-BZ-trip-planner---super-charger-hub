@@ -7,7 +7,7 @@ import {
   ExternalLink,
   ShieldAlert
 } from 'lucide-react';
-import { ChargingStation, DistanceUnit, LatLng, VehicleSpecs, WeatherAdjustmentConfig } from '../types';
+import { ChargingStation, DistanceUnit, LatLng, VehicleSpecs, WeatherAdjustmentConfig, CarRangeEstimateInput } from '../types';
 import { RouteChargeSummary, TripType, getDistanceMiles } from '../utils/routeCalculator';
 import { formatDistance, KM_PER_MILE } from '../utils/unitConverter';
 import { formatShortPlaceName } from '../utils/placeName';
@@ -35,6 +35,7 @@ interface ItineraryResultsProps {
   onResetFilters: () => void;
   specs: VehicleSpecs;
   weatherAdjustment: WeatherAdjustmentConfig;
+  carRangeEstimate?: CarRangeEstimateInput | null;
   explanation: string;
   theme: 'light' | 'dark';
 }
@@ -146,6 +147,7 @@ export default function ItineraryResults({
   onResetFilters,
   specs,
   weatherAdjustment,
+  carRangeEstimate,
   explanation,
   theme
 }: ItineraryResultsProps) {
@@ -799,6 +801,7 @@ export default function ItineraryResults({
                       calculatedStops={routeSummary.stops}
                       specs={specs}
                       weatherAdjustment={weatherAdjustment}
+                      carRangeEstimate={carRangeEstimate}
                       startingSoc={startingSoc}
                       tripType={tripType}
                       unit={distanceUnit}

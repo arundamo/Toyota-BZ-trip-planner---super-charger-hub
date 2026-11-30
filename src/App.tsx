@@ -6,13 +6,15 @@ import {
   VehicleSpecs,
   DistanceUnit,
   WeatherAdjustmentConfig,
-  SavedHomeLocation
+  SavedHomeLocation,
+  RecentDrivingMode,
+  CarRangeEstimateInput
 } from "./types";
 import { calculateRouteChargeTelemetry, getDistanceMiles, TripType } from "./utils/routeCalculator";
 import {
   DEFAULT_BZ_MODEL,
   DEFAULT_WEATHER_ADJUSTMENT,
-  getEffectiveVehicleRange
+  getEffectiveConsumptionAndRange
 } from "./data/toyotaModels";
 import UserGuide from "./components/UserGuide";
 import VehicleSelectorModal from "./components/VehicleSelectorModal";
@@ -23,6 +25,7 @@ import { getFallbackStations } from "./data/fallbackCorridors";
 import { detectCanadaUsBorderCrossings } from "./utils/borderUtils";
 import { buildFallbackChargingTips } from "./utils/chargingTips";
 import { formatShortPlaceName } from "./utils/placeName";
+import { KM_PER_MILE } from "./utils/unitConverter";
 
 const MAJOR_CITIES_COORDS: Record<string, LatLng> = {
   "waterloo, on": { lat: 43.4643, lng: -80.5204 },
@@ -102,6 +105,68 @@ function safeWriteStorage(key: string, value: string): void {
     localStorage.setItem(key, value);
   } catch {
     // Ignore storage quota or private mode errors
+  }
+}
+
+function safeRemoveStorage(key: string): void {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+const CAR_RANGE_STORAGE_KEY = 'toyota_bz_car_range_estimate';
+const CAR_RANGE_TTL_MS = 6 * 60 * 60 * 1000;
+
+interface StoredCarRangeEstimate {
+  carRangeInput: string;
+  unit: DistanceUnit;
+  drivingMode: RecentDrivingMode;
+  savedAt: number;
+}
+
+function loadValidCarRangeFromStorage(currentUnit: DistanceUnit): {
+  carRangeInput: string;
+  drivingMode: RecentDrivingMode;
+  savedAt: number | null;
+} {
+  try {
+    const raw = localStorage.getItem(CAR_RANGE_STORAGE_KEY);
+    if (!raw) return { carRangeInput: '', drivingMode: 'mixed', savedAt: null };
+    const parsed = JSON.parse(raw) as Partial<StoredCarRangeEstimate>;
+    if (
+      !parsed ||
+      typeof parsed.savedAt !== 'number' ||
+      Date.now() - parsed.savedAt > CAR_RANGE_TTL_MS ||
+      typeof parsed.carRangeInput !== 'string' ||
+      !parsed.carRangeInput.trim()
+    ) {
+      localStorage.removeItem(CAR_RANGE_STORAGE_KEY);
+      return { carRangeInput: '', drivingMode: 'mixed', savedAt: null };
+    }
+
+    let rangeText = parsed.carRangeInput.trim();
+    const storedUnit: DistanceUnit = parsed.unit === 'miles' ? 'miles' : 'km';
+    if (storedUnit !== currentUnit) {
+      const numeric = Number(rangeText);
+      if (Number.isFinite(numeric) && numeric > 0) {
+        rangeText = String(
+          currentUnit === 'miles'
+            ? Math.round(numeric / KM_PER_MILE)
+            : Math.round(numeric * KM_PER_MILE)
+        );
+      }
+    }
+
+    const mode: RecentDrivingMode =
+      parsed.drivingMode === 'city' || parsed.drivingMode === 'highway' || parsed.drivingMode === 'mixed'
+        ? parsed.drivingMode
+        : 'mixed';
+
+    return { carRangeInput: rangeText, drivingMode: mode, savedAt: parsed.savedAt };
+  } catch {
+    return { carRangeInput: '', drivingMode: 'mixed', savedAt: null };
   }
 }
 
@@ -189,7 +254,56 @@ export function App() {
     return (saved === 'km' || saved === 'miles') ? saved : 'km';
   });
 
+  // Optional Car Range Estimate & Recent Driving (remembered for 6 hours)
+  const [initialCarRangeState] = useState(() => loadValidCarRangeFromStorage(distanceUnit));
+  const [carRangeInput, setCarRangeInput] = useState<string>(initialCarRangeState.carRangeInput);
+  const [recentDriving, setRecentDriving] = useState<RecentDrivingMode>(initialCarRangeState.drivingMode);
+  const [carRangeSavedAt, setCarRangeSavedAt] = useState<number | null>(initialCarRangeState.savedAt);
+
+  const persistCarRangeState = (
+    nextInput: string,
+    nextUnit: DistanceUnit,
+    nextDriving: RecentDrivingMode
+  ) => {
+    if (!nextInput.trim()) {
+      safeRemoveStorage(CAR_RANGE_STORAGE_KEY);
+      setCarRangeSavedAt(null);
+      return;
+    }
+    const now = Date.now();
+    setCarRangeSavedAt(now);
+    const payload: StoredCarRangeEstimate = {
+      carRangeInput: nextInput,
+      unit: nextUnit,
+      drivingMode: nextDriving,
+      savedAt: now
+    };
+    safeWriteStorage(CAR_RANGE_STORAGE_KEY, JSON.stringify(payload));
+  };
+
+  const handleSetCarRangeInput = (val: string) => {
+    setCarRangeInput(val);
+    persistCarRangeState(val, distanceUnit, recentDriving);
+  };
+
+  const handleSetRecentDriving = (mode: RecentDrivingMode) => {
+    setRecentDriving(mode);
+    persistCarRangeState(carRangeInput, distanceUnit, mode);
+  };
+
   const handleToggleUnit = (unit: DistanceUnit) => {
+    if (unit !== distanceUnit && carRangeInput.trim()) {
+      const numeric = Number(carRangeInput.trim());
+      if (Number.isFinite(numeric) && numeric > 0) {
+        const converted = String(
+          unit === 'miles'
+            ? Math.round(numeric / KM_PER_MILE)
+            : Math.round(numeric * KM_PER_MILE)
+        );
+        setCarRangeInput(converted);
+        persistCarRangeState(converted, unit, recentDriving);
+      }
+    }
     setDistanceUnit(unit);
     safeWriteStorage('toyota_bz_distance_unit', unit);
   };
@@ -311,9 +425,10 @@ export function App() {
     homeActive: boolean,
     pnc: boolean,
     nacs: boolean,
-    minKw: number
+    minKw: number,
+    carEstimate: CarRangeEstimateInput | null
   ) =>
-    `${orig}|${dest}|${socStart}|${socGoal}|${tType}|${destCharge}|${unit}|${specsId}|${weather.mode}:${weather.customPercent}|${homeActive}|${pnc}|${nacs}|${minKw}`;
+    `${orig}|${dest}|${socStart}|${socGoal}|${tType}|${destCharge}|${unit}|${specsId}|${weather.mode}:${weather.customPercent}|${homeActive}|${pnc}|${nacs}|${minKw}|${carEstimate?.rangeValue ?? ''}:${carEstimate?.unit ?? ''}:${carEstimate?.drivingMode ?? ''}`;
 
   // Run initial default route calculation silently on mount without scrolling
   useEffect(() => {
@@ -360,6 +475,27 @@ export function App() {
       }, 60);
     }
 
+    let activeCarRangeInput = carRangeInput;
+    let activeRecentDriving = recentDriving;
+    if (carRangeSavedAt && Date.now() - carRangeSavedAt > CAR_RANGE_TTL_MS) {
+      activeCarRangeInput = '';
+      activeRecentDriving = 'mixed';
+      setCarRangeInput('');
+      setRecentDriving('mixed');
+      setCarRangeSavedAt(null);
+      safeRemoveStorage(CAR_RANGE_STORAGE_KEY);
+    }
+
+    const activeCarRangeEstimate: CarRangeEstimateInput | null = activeCarRangeInput.trim()
+      ? {
+          rangeValue: Number.isNaN(Number(activeCarRangeInput.trim()))
+            ? 0
+            : Number(activeCarRangeInput.trim()),
+          unit: distanceUnit,
+          drivingMode: activeRecentDriving
+        }
+      : null;
+
     const searchEndsAtHome = doesTripEndAtHome(tripType, dest, resolvedDest, savedHome);
     const searchHomeChargingActive = canChargeAtHome && searchEndsAtHome;
     const searchDestSafetyActive = tripType === 'one-way' && hasDestinationCharging && !searchHomeChargingActive;
@@ -382,7 +518,8 @@ export function App() {
       searchHomeChargingActive,
       filterPnC,
       filterNacsOnly,
-      minPowerKw
+      minPowerKw,
+      activeCarRangeEstimate
     );
 
     try {
@@ -406,7 +543,8 @@ export function App() {
           distanceUnit,
           filterPnC,
           filterNacsOnly,
-          minPowerKw
+          minPowerKw,
+          carRangeEstimate: activeCarRangeEstimate
         })
       });
 
@@ -477,7 +615,8 @@ export function App() {
         hasDestinationCharging,
         'auto',
         weatherAdjustment,
-        searchHomeChargingActive
+        searchHomeChargingActive,
+        activeCarRangeEstimate
       );
       const borderInfo = detectCanadaUsBorderCrossings(
         orig,
@@ -542,6 +681,16 @@ export function App() {
     return true;
   });
 
+  const carRangeEstimate: CarRangeEstimateInput | null = carRangeInput.trim()
+    ? {
+        rangeValue: Number.isNaN(Number(carRangeInput.trim()))
+          ? 0
+          : Number(carRangeInput.trim()),
+        unit: distanceUnit,
+        drivingMode: recentDriving
+      }
+    : null;
+
   // Calculate telemetry (always automatic stop planning)
   const routeSummary = calculateRouteChargeTelemetry(
     startingSoc,
@@ -554,10 +703,11 @@ export function App() {
     hasDestinationCharging,
     'auto',
     weatherAdjustment,
-    plannedHomeChargingActive
+    plannedHomeChargingActive,
+    carRangeEstimate
   );
 
-  // Keep Charging tips numbers synchronized whenever live controls (weather, units, SoC, trip type, home charging) change
+  // Keep Charging tips numbers synchronized whenever live controls (weather, units, SoC, trip type, home charging, car range) change
   const currentTipsKey = buildTipsKey(
     origin,
     destination,
@@ -571,7 +721,8 @@ export function App() {
     plannedHomeChargingActive,
     filterPnC,
     filterNacsOnly,
-    minPowerKw
+    minPowerKw,
+    carRangeEstimate
   );
 
   useEffect(() => {
@@ -612,7 +763,12 @@ export function App() {
     weatherAdjustment
   ]);
 
-  const effectiveRangeInfo = getEffectiveVehicleRange(selectedVehicleSpecs, weatherAdjustment);
+  const effectiveRangeInfo = getEffectiveConsumptionAndRange(
+    selectedVehicleSpecs,
+    startingSoc,
+    weatherAdjustment,
+    carRangeEstimate
+  );
   const startingRangeMiles = Math.round((startingSoc / 100) * effectiveRangeInfo.effectiveRangeMiles);
 
   return (
@@ -720,6 +876,11 @@ export function App() {
               homeChargingActive={formHomeChargingActive}
               destChargingSafetyActive={formDestSafetyActive}
               distanceUnit={distanceUnit}
+              carRangeInput={carRangeInput}
+              setCarRangeInput={handleSetCarRangeInput}
+              recentDriving={recentDriving}
+              setRecentDriving={handleSetRecentDriving}
+              carRangeStatus={effectiveRangeInfo.carRangeEvaluation}
               recentTrips={recentTrips}
               onSelectRecentTrip={handleSelectRecentTrip}
             />
@@ -752,6 +913,7 @@ export function App() {
                   onResetFilters={handleResetFilters}
                   specs={selectedVehicleSpecs}
                   weatherAdjustment={weatherAdjustment}
+                  carRangeEstimate={carRangeEstimate}
                   explanation={explanation}
                   theme={resolvedTheme}
                 />

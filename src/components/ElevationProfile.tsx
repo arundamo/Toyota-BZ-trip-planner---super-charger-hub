@@ -20,7 +20,7 @@ import {
   ChevronDown,
   ChevronUp
 } from 'lucide-react';
-import { LatLng, VehicleSpecs, DistanceUnit, WeatherAdjustmentConfig } from '../types';
+import { LatLng, VehicleSpecs, DistanceUnit, WeatherAdjustmentConfig, CarRangeEstimateInput } from '../types';
 import { CalculatedStationStop, TripType } from '../utils/routeCalculator';
 import {
   sampleRouteElevationPoints,
@@ -28,6 +28,7 @@ import {
   ElevationPoint,
   TerrainSummary
 } from '../utils/elevationCalculator';
+import { getEffectiveConsumptionAndRange, getDrivingModeLabel } from '../data/toyotaModels';
 
 interface ElevationProfileProps {
   originName: string;
@@ -38,6 +39,7 @@ interface ElevationProfileProps {
   calculatedStops: CalculatedStationStop[];
   specs: VehicleSpecs;
   weatherAdjustment?: WeatherAdjustmentConfig;
+  carRangeEstimate?: CarRangeEstimateInput | null;
   startingSoc: number;
   tripType: TripType;
   unit: DistanceUnit;
@@ -51,6 +53,7 @@ export const ElevationProfile: React.FC<ElevationProfileProps> = ({
   calculatedStops,
   specs,
   weatherAdjustment,
+  carRangeEstimate,
   startingSoc,
   tripType,
   unit,
@@ -128,6 +131,10 @@ export const ElevationProfile: React.FC<ElevationProfileProps> = ({
     };
   }, [pointsKey, sampledPoints]);
 
+  const effectiveConsumptionInfo = useMemo(() => {
+    return getEffectiveConsumptionAndRange(specs, startingSoc, weatherAdjustment, carRangeEstimate);
+  }, [specs, startingSoc, weatherAdjustment, carRangeEstimate]);
+
   const terrainSummary: TerrainSummary | null = useMemo(() => {
     if (!realElevations) return null;
     return buildTerrainSummaryFromElevations(
@@ -136,9 +143,10 @@ export const ElevationProfile: React.FC<ElevationProfileProps> = ({
       specs,
       startingSoc,
       tripType,
-      weatherAdjustment
+      weatherAdjustment,
+      carRangeEstimate
     );
-  }, [sampledPoints, realElevations, specs, startingSoc, tripType, weatherAdjustment]);
+  }, [sampledPoints, realElevations, specs, startingSoc, tripType, weatherAdjustment, carRangeEstimate]);
 
   const displayPoints = useMemo(() => {
     if (!terrainSummary) return [];
@@ -560,6 +568,19 @@ export const ElevationProfile: React.FC<ElevationProfileProps> = ({
 
         {calcDetailsOpen && (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 text-[13px] text-slate-600 dark:text-slate-400">
+            {effectiveConsumptionInfo.usingCarRangeEstimate && (
+              <div className="sm:col-span-2 bg-slate-50 dark:bg-[#111a2e] p-3 rounded-xl space-y-1">
+                <div className="font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                  <Zap className="h-4 w-4 text-cyan-500" />
+                  <span>Using your car&apos;s estimate</span>
+                </div>
+                <p className="leading-relaxed">
+                  Baseline draw ({effectiveConsumptionInfo.carRangeEvaluation.roundedKwhPer100Km} kWh/100km,{' '}
+                  {getDrivingModeLabel(effectiveConsumptionInfo.carRangeEvaluation.drivingMode)}) comes from your entered car range without applying the weather adjustment. Terrain gains and regenerative braking are added on top.
+                </p>
+              </div>
+            )}
+
             <div className="bg-slate-50 dark:bg-[#111a2e] p-3 rounded-xl space-y-1">
               <div className="font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
                 <TrendingUp className="h-4 w-4 text-amber-500" />

@@ -1,4 +1,11 @@
-import { VehicleSpecs, WeatherAdjustmentConfig, WeatherAdjustmentMode } from '../types';
+import {
+  VehicleSpecs,
+  WeatherAdjustmentConfig,
+  WeatherAdjustmentMode,
+  CarRangeEstimateInput,
+  RecentDrivingMode,
+  DistanceUnit
+} from '../types';
 
 export const TOYOTA_BZ_CATALOG: VehicleSpecs[] = [
   // 1. 2026 Toyota bZ (North American Lineup - "4X" dropped from 2026 model year)
@@ -365,4 +372,177 @@ export function getEffectiveVehicleRange(
     explanation
   };
 }
+
+export const CAR_RANGE_MIN_KWH_PER_100KM = 12;
+export const CAR_RANGE_MAX_KWH_PER_100KM = 30;
+const KM_PER_MILE_VALUE = 1.609344;
+
+export function getDrivingModeAdjustmentPercent(mode: RecentDrivingMode): number {
+  if (mode === 'city') return 10;
+  if (mode === 'highway') return 0;
+  return 5;
+}
+
+export function getDrivingModeLabel(mode: RecentDrivingMode): string {
+  if (mode === 'city') return 'Mostly city (+10%)';
+  if (mode === 'highway') return 'Mostly highway (0%)';
+  return 'Mixed (+5%)';
+}
+
+export interface EvaluatedCarRangeEstimate {
+  hasInput: boolean;
+  isActive: boolean;
+  isOutOfRange: boolean;
+  drivingMode: RecentDrivingMode;
+  drivingPenaltyPercent: number;
+  baseKwhPer100Km: number | null;
+  adjustedKwhPer100Km: number | null;
+  roundedKwhPer100Km: number | null;
+  adjustedWhPerMile: number | null;
+  effectiveRangeMiles: number | null;
+  carRangeKm: number | null;
+  unit: DistanceUnit;
+}
+
+export function evaluateCarRangeEstimate(
+  specs: VehicleSpecs,
+  startingSoc: number,
+  carRangeEstimate?: CarRangeEstimateInput | null
+): EvaluatedCarRangeEstimate {
+  const drivingMode: RecentDrivingMode = carRangeEstimate?.drivingMode || 'mixed';
+  const unit: DistanceUnit = carRangeEstimate?.unit || 'km';
+  const drivingPenaltyPercent = getDrivingModeAdjustmentPercent(drivingMode);
+  const rawVal = carRangeEstimate?.rangeValue;
+
+  if (rawVal === null || rawVal === undefined || Number.isNaN(rawVal)) {
+    return {
+      hasInput: false,
+      isActive: false,
+      isOutOfRange: false,
+      drivingMode,
+      drivingPenaltyPercent,
+      baseKwhPer100Km: null,
+      adjustedKwhPer100Km: null,
+      roundedKwhPer100Km: null,
+      adjustedWhPerMile: null,
+      effectiveRangeMiles: null,
+      carRangeKm: null,
+      unit
+    };
+  }
+
+  if (!Number.isFinite(rawVal) || rawVal <= 0) {
+    return {
+      hasInput: true,
+      isActive: false,
+      isOutOfRange: true,
+      drivingMode,
+      drivingPenaltyPercent,
+      baseKwhPer100Km: null,
+      adjustedKwhPer100Km: null,
+      roundedKwhPer100Km: null,
+      adjustedWhPerMile: null,
+      effectiveRangeMiles: null,
+      carRangeKm: null,
+      unit
+    };
+  }
+
+  const carRangeKm = unit === 'miles' ? rawVal * KM_PER_MILE_VALUE : rawVal;
+  const usableKwh = specs.usableCapacityKwh || specs.batteryCapacityKwh || 71.4;
+  const safeSoc = Math.min(100, Math.max(5, startingSoc));
+  const baseKwhPer100Km = (((safeSoc / 100) * usableKwh) / carRangeKm) * 100;
+  const adjustedKwhPer100Km = baseKwhPer100Km * (1 + drivingPenaltyPercent / 100);
+  const isOutOfRange =
+    !Number.isFinite(adjustedKwhPer100Km) ||
+    adjustedKwhPer100Km < CAR_RANGE_MIN_KWH_PER_100KM ||
+    adjustedKwhPer100Km > CAR_RANGE_MAX_KWH_PER_100KM;
+
+  if (isOutOfRange) {
+    return {
+      hasInput: true,
+      isActive: false,
+      isOutOfRange: true,
+      drivingMode,
+      drivingPenaltyPercent,
+      baseKwhPer100Km,
+      adjustedKwhPer100Km,
+      roundedKwhPer100Km: Math.round(adjustedKwhPer100Km),
+      adjustedWhPerMile: null,
+      effectiveRangeMiles: null,
+      carRangeKm,
+      unit
+    };
+  }
+
+  const effectiveRangeKm = (usableKwh / adjustedKwhPer100Km) * 100;
+  const effectiveRangeMiles = effectiveRangeKm / KM_PER_MILE_VALUE;
+  const adjustedWhPerMile = adjustedKwhPer100Km * 10 * KM_PER_MILE_VALUE;
+
+  return {
+    hasInput: true,
+    isActive: true,
+    isOutOfRange: false,
+    drivingMode,
+    drivingPenaltyPercent,
+    baseKwhPer100Km,
+    adjustedKwhPer100Km,
+    roundedKwhPer100Km: Math.round(adjustedKwhPer100Km),
+    adjustedWhPerMile,
+    effectiveRangeMiles,
+    carRangeKm,
+    unit
+  };
+}
+
+export function getEffectiveConsumptionAndRange(
+  specs: VehicleSpecs,
+  startingSoc: number,
+  weatherAdjustment?: WeatherAdjustmentConfig,
+  carRangeEstimate?: CarRangeEstimateInput | null,
+  date: Date = new Date()
+): {
+  effectiveRangeMiles: number;
+  consumptionPenaltyPercent: number;
+  consumptionMultiplier: number;
+  baseWhPerMile: number;
+  isWinterActive: boolean;
+  usingCarRangeEstimate: boolean;
+  carRangeEvaluation: EvaluatedCarRangeEstimate;
+  explanation: string;
+} {
+  const carEval = evaluateCarRangeEstimate(specs, startingSoc, carRangeEstimate);
+  if (
+    carEval.isActive &&
+    carEval.effectiveRangeMiles !== null &&
+    carEval.adjustedWhPerMile !== null &&
+    carEval.roundedKwhPer100Km !== null
+  ) {
+    const drivingLabel = getDrivingModeLabel(carEval.drivingMode);
+    return {
+      effectiveRangeMiles: carEval.effectiveRangeMiles,
+      consumptionPenaltyPercent: carEval.drivingPenaltyPercent,
+      consumptionMultiplier: 1 + carEval.drivingPenaltyPercent / 100,
+      baseWhPerMile: Math.round(carEval.adjustedWhPerMile),
+      isWinterActive: false,
+      usingCarRangeEstimate: true,
+      carRangeEvaluation: carEval,
+      explanation: `Using your car's estimate · ${carEval.roundedKwhPer100Km} kWh/100km (${drivingLabel})`
+    };
+  }
+
+  const defaultRange = getEffectiveVehicleRange(specs, weatherAdjustment, date);
+  const baseWhPerMile = Math.round((specs.consumptionWhPerMile || 245) * defaultRange.consumptionMultiplier);
+  return {
+    effectiveRangeMiles: defaultRange.effectiveRangeMiles,
+    consumptionPenaltyPercent: defaultRange.consumptionPenaltyPercent,
+    consumptionMultiplier: defaultRange.consumptionMultiplier,
+    baseWhPerMile,
+    isWinterActive: defaultRange.isWinterActive,
+    usingCarRangeEstimate: false,
+    carRangeEvaluation: carEval,
+    explanation: defaultRange.explanation
+  };
+}
+
 

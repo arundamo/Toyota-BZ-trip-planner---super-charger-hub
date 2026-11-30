@@ -1,6 +1,6 @@
-import { LatLng, VehicleSpecs, WeatherAdjustmentConfig } from '../types';
+import { LatLng, VehicleSpecs, WeatherAdjustmentConfig, CarRangeEstimateInput } from '../types';
 import { CalculatedStationStop, TripType } from './routeCalculator';
-import { getEffectiveVehicleRange } from '../data/toyotaModels';
+import { getEffectiveConsumptionAndRange } from '../data/toyotaModels';
 
 export interface ElevationPoint {
   distanceMiles: number;
@@ -198,7 +198,8 @@ export function buildTerrainSummaryFromElevations(
   specs: VehicleSpecs,
   startingSoc: number = 80,
   tripType: TripType = 'one-way',
-  weatherAdjustment?: WeatherAdjustmentConfig
+  weatherAdjustment?: WeatherAdjustmentConfig,
+  carRangeEstimate?: CarRangeEstimateInput | null
 ): TerrainSummary | null {
   if (
     sampledPoints.length < 2 ||
@@ -208,8 +209,12 @@ export function buildTerrainSummaryFromElevations(
     return null;
   }
 
-  const { consumptionMultiplier } = getEffectiveVehicleRange(specs, weatherAdjustment);
-  const baseWhPerMile = Math.round((specs.consumptionWhPerMile || 245) * consumptionMultiplier);
+  const { baseWhPerMile } = getEffectiveConsumptionAndRange(
+    specs,
+    startingSoc,
+    weatherAdjustment,
+    carRangeEstimate
+  );
   const baseKwhPer100Km = baseWhPerMile * 0.0621371;
 
   let vehicleMassKg = specs.drivetrain === 'AWD' ? 2080 : 2000;

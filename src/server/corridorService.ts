@@ -288,7 +288,8 @@ export async function analyzeRouteHandler(req: any, res: any) {
     distanceUnit,
     filterPnC,
     filterNacsOnly,
-    minPowerKw
+    minPowerKw,
+    carRangeEstimate
   } = body;
 
   if (!origin || !destination) {
@@ -357,7 +358,12 @@ export async function analyzeRouteHandler(req: any, res: any) {
     return true;
   });
 
-  const { DEFAULT_BZ_MODEL, DEFAULT_WEATHER_ADJUSTMENT, getWeatherAdjustmentDetails } = await import("../data/toyotaModels");
+  const {
+    DEFAULT_BZ_MODEL,
+    DEFAULT_WEATHER_ADJUSTMENT,
+    getWeatherAdjustmentDetails,
+    getDrivingModeLabel
+  } = await import("../data/toyotaModels");
   const { calculateRouteChargeTelemetry } = await import("../utils/routeCalculator");
   const { detectCanadaUsBorderCrossings } = await import("../utils/borderUtils");
   const { formatDistance } = await import("../utils/unitConverter");
@@ -378,7 +384,8 @@ export async function analyzeRouteHandler(req: any, res: any) {
     Boolean(hasDestinationCharging),
     stopsPreference === undefined ? 'auto' : stopsPreference,
     activeWeather,
-    Boolean(homeChargingActive)
+    Boolean(homeChargingActive),
+    carRangeEstimate || null
   );
 
   const borderInfo = detectCanadaUsBorderCrossings(
@@ -410,6 +417,13 @@ export async function analyzeRouteHandler(req: any, res: any) {
   let explanation = "";
   let aiSource: 'gemini' | 'corridor-fallback' = 'corridor-fallback';
 
+  const usingCarEstimate = Boolean(
+    routeSummary.usingCarRangeEstimate && routeSummary.carRangeConsumptionKwhPer100Km
+  );
+  const carDrivingLabel = routeSummary.carRangeDrivingMode
+    ? getDrivingModeLabel(routeSummary.carRangeDrivingMode)
+    : 'Mixed (+5%)';
+
   if (client) {
     try {
       const prompt = `
@@ -422,14 +436,21 @@ ${normalizedTripType === 'two-way' ? `- Turnaround arrival at ${destination}: ${
 - Charging stops count: ${routeSummary.stops.length}
 - Total charging time: ${routeSummary.totalChargeMinutes} min
 ${stopFacts}
-- Weather adjustment: ${weatherDetails.isActive ? `Active (+${weatherDetails.consumptionIncreasePercent}% consumption)` : 'Off (0%)'}
+- Consumption basis: ${
+  usingCarEstimate
+    ? `Using your car's range estimate (${routeSummary.carRangeConsumptionKwhPer100Km} kWh/100km, ${carDrivingLabel}; weather adjustment not applied)`
+    : weatherDetails.isActive
+      ? `Default vehicle range with weather adjustment (+${weatherDetails.consumptionIncreasePercent}% consumption)`
+      : 'Default vehicle range (weather adjustment off)'
+}
 - Canada-US border crossings: ${borderInfo.crossingCount} (${borderInfo.totalBorderMinutes} min total border allowance, varies)
 
 Task:
-Write at most 3 short, practical charging and driving tips for this trip (for example: preconditioning before the stop, border tip if crossing border, cold-weather tip if winter adjustment is active).
+Write at most 3 short, practical charging and driving tips for this trip (for example: preconditioning before the stop, border tip if crossing border, cold-weather tip if default weather adjustment is active, or noting that the plan uses the car's range estimate when active).
 Strict rules:
-1. Use ONLY the exact computed numbers above whenever mentioning kWh, distance, SoC percentages, or charge minutes. NEVER recalculate, estimate different numbers, or invent stall counts.
-2. Maximum 3 short sentences, plain text only (no bullets, no markdown, no headings).
+1. Use ONLY the exact computed numbers above whenever mentioning kWh, kWh/100km, distance, SoC percentages, or charge minutes. NEVER recalculate, estimate different numbers, or invent stall counts.
+2. ${usingCarEstimate ? "Explicitly mention in one brief phrase that this plan uses your car's range estimate." : "Follow the consumption basis above accurately."}
+3. Maximum 3 short sentences, plain text only (no bullets, no markdown, no headings).
 `;
 
       const responseSchema = {

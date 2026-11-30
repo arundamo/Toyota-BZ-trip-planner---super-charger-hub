@@ -4,12 +4,14 @@ import {
   Navigation,
   ArrowUpDown,
   Minus,
-  Plus
+  Plus,
+  AlertTriangle
 } from 'lucide-react';
-import { LatLng, DistanceUnit, VehicleSpecs } from '../types';
+import { LatLng, DistanceUnit, RecentDrivingMode } from '../types';
 import { TripType } from '../utils/routeCalculator';
 import { formatDistance } from '../utils/unitConverter';
 import { formatShortPlaceName } from '../utils/placeName';
+import { EvaluatedCarRangeEstimate } from '../data/toyotaModels';
 import LocationInput from './LocationInput';
 
 export interface RecentTrip {
@@ -44,6 +46,11 @@ interface TripPlannerFormProps {
   homeChargingActive: boolean;
   destChargingSafetyActive?: boolean;
   distanceUnit: DistanceUnit;
+  carRangeInput: string;
+  setCarRangeInput: (val: string) => void;
+  recentDriving: RecentDrivingMode;
+  setRecentDriving: (mode: RecentDrivingMode) => void;
+  carRangeStatus: EvaluatedCarRangeEstimate;
   recentTrips: RecentTrip[];
   onSelectRecentTrip: (trip: RecentTrip) => void;
 }
@@ -75,9 +82,15 @@ export default function TripPlannerForm({
   homeChargingActive,
   destChargingSafetyActive = false,
   distanceUnit,
+  carRangeInput,
+  setCarRangeInput,
+  recentDriving,
+  setRecentDriving,
+  carRangeStatus,
   recentTrips,
   onSelectRecentTrip
 }: TripPlannerFormProps) {
+  const hasCarRangeFilled = carRangeInput.trim().length > 0;
   const safetyMinActive = homeChargingActive || destChargingSafetyActive;
   const [openPicker, setOpenPicker] = useState<'start' | 'arrive' | null>(null);
   const pickerContainerRef = useRef<HTMLDivElement>(null);
@@ -191,9 +204,15 @@ export default function TripPlannerForm({
                 <Plus className="w-4 h-4" />
               </button>
             </div>
-            <span className="text-[12px] text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
-              ≈ {formatDistance(startingRangeMiles, distanceUnit)}
-              {isWinterActive && ' · winter'}
+            <span className="text-[12px] text-slate-500 dark:text-slate-400 tabular-nums mt-0.5 leading-snug">
+              {carRangeStatus.isActive && carRangeStatus.roundedKwhPer100Km !== null ? (
+                <>Using your car&apos;s estimate · {carRangeStatus.roundedKwhPer100Km} kWh/100km</>
+              ) : (
+                <>
+                  ≈ {formatDistance(startingRangeMiles, distanceUnit)}
+                  {isWinterActive && ' · winter'}
+                </>
+              )}
             </span>
 
             {openPicker === 'start' && (
@@ -290,6 +309,80 @@ export default function TripPlannerForm({
               </div>
             )}
           </div>
+        </div>
+
+        {/* Optional car range & recent driving */}
+        <div className="bg-slate-50 dark:bg-[#111a2e] rounded-xl p-3 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <label
+              htmlFor="car-range-input"
+              className="text-[13px] text-slate-600 dark:text-slate-300"
+            >
+              Range shown in car (optional)
+            </label>
+            <div className="relative flex items-center w-32 sm:w-36 shrink-0">
+              <input
+                id="car-range-input"
+                type="number"
+                inputMode="decimal"
+                min="1"
+                step="any"
+                placeholder="e.g. 300"
+                value={carRangeInput}
+                onChange={(e) => setCarRangeInput(e.target.value)}
+                className="w-full min-h-[40px] pl-3 pr-9 rounded-lg bg-white dark:bg-[#0c1322] border border-slate-200 dark:border-slate-700 text-[14px] font-semibold tabular-nums text-slate-900 dark:text-slate-100 placeholder:text-slate-400 placeholder:font-normal outline-none focus:border-cyan-500 transition-colors"
+              />
+              <span className="absolute right-2.5 text-[12px] font-semibold text-slate-500 dark:text-slate-400 pointer-events-none select-none">
+                {distanceUnit === 'km' ? 'km' : 'mi'}
+              </span>
+            </div>
+          </div>
+
+          {carRangeStatus.isOutOfRange && (
+            <div className="flex items-center gap-1.5 text-[12px] text-amber-600 dark:text-amber-400">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              <span>That range looks off — check the number</span>
+            </div>
+          )}
+
+          {hasCarRangeFilled && (
+            <div className="space-y-1.5 pt-0.5">
+              <span className="text-[12px] text-slate-500 dark:text-slate-400 block">
+                Recent driving
+              </span>
+              <div className="grid grid-cols-3 gap-1 rounded-xl bg-slate-100 dark:bg-[#0c1322] p-1 border border-slate-200 dark:border-slate-800">
+                {(
+                  [
+                    { id: 'city', label: 'Mostly city', adj: '+10%' },
+                    { id: 'mixed', label: 'Mixed', adj: '+5%' },
+                    { id: 'highway', label: 'Mostly highway', adj: '0%' }
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setRecentDriving(opt.id)}
+                    className={`min-h-[44px] px-1.5 py-1 rounded-lg text-[12px] leading-tight font-semibold transition-colors cursor-pointer flex flex-col items-center justify-center text-center ${
+                      recentDriving === opt.id
+                        ? 'bg-cyan-500 text-slate-950'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                    }`}
+                  >
+                    <span>{opt.label}</span>
+                    <span
+                      className={`text-[11px] tabular-nums ${
+                        recentDriving === opt.id
+                          ? 'text-slate-900/80'
+                          : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      ({opt.adj})
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Segmented control: One-way | Round trip */}

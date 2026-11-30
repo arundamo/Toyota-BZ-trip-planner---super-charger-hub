@@ -88,3 +88,12 @@ export interface SavedHomeLocation {
   coords: LatLng | null;
 }
 
+export type RecentDrivingMode = 'city' | 'mixed' | 'highway';
+
+export interface CarRangeEstimateInput {
+  rangeValue: number | null;
+  unit: DistanceUnit;
+  drivingMode: RecentDrivingMode;
+}
+
+
