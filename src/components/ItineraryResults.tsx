@@ -38,6 +38,8 @@ interface ItineraryResultsProps {
   carRangeEstimate?: CarRangeEstimateInput | null;
   explanation: string;
   theme: 'light' | 'dark';
+  /** Real driving route geometry to draw on the map. */
+  routePath?: LatLng[] | null;
 }
 
 function formatDuration(totalMinutes: number): string {
@@ -149,7 +151,8 @@ export default function ItineraryResults({
   weatherAdjustment,
   carRangeEstimate,
   explanation,
-  theme
+  theme,
+  routePath = null
 }: ItineraryResultsProps) {
   const [backupOpen, setBackupOpen] = useState(false);
   const [elevationOpen, setElevationOpen] = useState(false);
@@ -266,9 +269,12 @@ export default function ItineraryResults({
     return detectCanadaUsBorderCrossings(origin, destination, originCoords, destCoords, tripType);
   }, [origin, destination, originCoords, destCoords, tripType]);
 
+  // Prefer the routing provider's real drive time; fall back to an average-speed estimate.
   const estimatedDriveMinutes = Math.max(
     5,
-    Math.round((routeSummary.totalDistanceMiles / 62) * 60)
+    typeof routeSummary.routeDurationMinutes === 'number'
+      ? Math.round(routeSummary.routeDurationMinutes * (tripType === 'two-way' ? 2 : 1))
+      : Math.round((routeSummary.totalDistanceMiles / 62) * 60)
   );
   const totalTripMinutes = estimatedDriveMinutes + sumStopChargeMinutes + borderInfo.totalBorderMinutes;
 
@@ -394,6 +400,20 @@ export default function ItineraryResults({
             {formatDistance(stop.distanceFromOriginMiles, distanceUnit)} from start
           </div>
 
+          <div className="text-[12px] text-slate-500 dark:text-slate-400 line-clamp-1 break-words">
+            {stop.station.address}
+          </div>
+
+          <div className="text-[12px] text-slate-500 dark:text-slate-400 tabular-nums">
+            {stop.station.totalStalls > 0 ? `${stop.station.totalStalls} stalls · ` : ''}
+            up to {Math.min(stop.station.speedKw, specs.maxChargeRateKw)} kW for your car
+            {stop.station.hours && !/24 hours/i.test(stop.station.hours) ? ` · ${stop.station.hours}` : ''}
+          </div>
+
+          <div className="text-[12px] text-slate-500 dark:text-slate-400">
+            {stop.station.pricingText ? stop.station.pricingText : 'Price shown in the Tesla app'}
+          </div>
+
           <div className="text-[14px] text-slate-800 dark:text-slate-200 tabular-nums">
             Arrive {arrivalDisplay} → charge to {stop.targetDepartureSoc}% · {stop.estimatedChargeMinutes} min
           </div>
@@ -413,7 +433,7 @@ export default function ItineraryResults({
           )}
 
           <div>
-            {stop.station.plugAndCharge ? (
+            {stop.station.plugAndCharge && specs.plugAndChargeSupported ? (
               <span className="inline-block text-[12px] font-semibold text-emerald-600 dark:text-emerald-400">
                 Plug and Charge
               </span>
@@ -709,6 +729,7 @@ export default function ItineraryResults({
             showOptionalStations={showOptionalStations}
             maxChargeRateKw={specs.maxChargeRateKw}
             vehicleModel={specs.model}
+            routePath={routePath}
           />
 
           {/* 6. Collapsible Rows (collapsed by default) */}

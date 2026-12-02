@@ -8,11 +8,13 @@ import {
   reverseGeocodeHandler,
   elevationHandler
 } from "./src/server/corridorService";
+import { isRoutingConfigured } from "./src/server/routingService";
+import { isStationDataConfigured } from "./src/server/stationService";
 
 dotenv.config();
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json());
 
@@ -20,7 +22,9 @@ app.use(express.json());
 app.get("/api/health", (_req, res) => {
   res.json({ 
     status: "ok", 
-    geminiConfigured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== "MY_GEMINI_API_KEY") 
+    geminiConfigured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== "MY_GEMINI_API_KEY"),
+    routingConfigured: isRoutingConfigured(),
+    stationsConfigured: isStationDataConfigured()
   });
 });
 

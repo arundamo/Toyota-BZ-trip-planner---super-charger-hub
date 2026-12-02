@@ -2,10 +2,11 @@ import { GoogleGenAI, Type } from "@google/genai";
 import { 
   FALLBACK_STATIONS, 
   POPULAR_LOCATIONS_INDEX, 
-  getDistance, 
-  getFallbackStations,
-  bridgeCorridorGaps
+  getDistance
 } from "../data/fallbackCorridors";
+import { getDrivingRoute, RoutingError, DrivingRoute } from "./routingService";
+import type { ChargingStation } from "../types";
+import { getStationsAlongRoute, StationDataError } from "./stationService";
 
 let geminiClient: GoogleGenAI | null = null;
 
@@ -345,11 +346,48 @@ export async function analyzeRouteHandler(req: any, res: any) {
     bodyDestCoords || (Array.isArray(routeCoords) ? routeCoords[1] : null)
   );
 
-  // Always source chargers from verified corridor database (never generate stations/stall counts with AI)
-  let verifiedStations = getFallbackStations(origin, destination, originCoords, destCoords);
-  if (originCoords && destCoords && verifiedStations.length > 0) {
-    verifiedStations = bridgeCorridorGaps(originCoords, destCoords, verifiedStations, 135);
+  if (!originCoords || !destCoords) {
+    return res.status(400).json({
+      error: "We couldn't find one of those places. Pick a suggestion from the list and try again.",
+      code: "place_not_found"
+    });
   }
+
+  // 1. Real driving route (never a straight line)
+  let drivingRoute: DrivingRoute;
+  try {
+    drivingRoute = await getDrivingRoute(originCoords, destCoords);
+  } catch (err) {
+    if (err instanceof RoutingError) {
+      const status = err.code === "no_route" ? 422 : 503;
+      return res.status(status).json({
+        error:
+          err.code === "no_route"
+            ? err.message
+            : "Couldn't get a driving route right now. Please try again in a minute.",
+        code: `routing_${err.code}`
+      });
+    }
+    return res.status(503).json({ error: "Couldn't get a driving route right now. Please try again in a minute.", code: "routing_unavailable" });
+  }
+
+  // 2. Real Superchargers along that route (never invented)
+  let verifiedStations: ChargingStation[];
+  try {
+    verifiedStations = await getStationsAlongRoute(drivingRoute);
+  } catch (err) {
+    const code = err instanceof StationDataError ? err.code : "unavailable";
+    return res.status(503).json({
+      error: "Couldn't load charger data right now. Please try again in a minute.",
+      code: `stations_${code}`
+    });
+  }
+
+  const routeGeometry = {
+    coordinates: drivingRoute.coordinates,
+    distanceMiles: drivingRoute.distanceMiles,
+    durationMinutes: drivingRoute.durationMinutes
+  };
 
   const effectiveStationsForPlan = verifiedStations.filter(s => {
     if (filterPnC && !s.plugAndCharge) return false;
@@ -385,8 +423,17 @@ export async function analyzeRouteHandler(req: any, res: any) {
     stopsPreference === undefined ? 'auto' : stopsPreference,
     activeWeather,
     Boolean(homeChargingActive),
-    carRangeEstimate || null
+    carRangeEstimate || null,
+    routeGeometry
   );
+
+  const chargerGaps = routeSummary.chargerGaps || [];
+  const gapFacts =
+    chargerGaps.length === 0
+      ? "- Charger gaps: none"
+      : `- Charger gaps (NO compatible Supercharger within range): ${chargerGaps
+          .map(g => `${g.fromLabel === 'Start' ? origin : g.fromLabel} to ${g.toLabel === 'Destination' ? destination : g.toLabel} (${formatDistance(g.lengthMiles, normalizedUnit)})`)
+          .join('; ')}`;
 
   const borderInfo = detectCanadaUsBorderCrossings(
     origin,
@@ -444,13 +491,15 @@ ${stopFacts}
       : 'Default vehicle range (weather adjustment off)'
 }
 - Canada-US border crossings: ${borderInfo.crossingCount} (${borderInfo.totalBorderMinutes} min total border allowance, varies)
+${gapFacts}
 
 Task:
 Write at most 3 short, practical charging and driving tips for this trip (for example: preconditioning before the stop, border tip if crossing border, cold-weather tip if default weather adjustment is active, or noting that the plan uses the car's range estimate when active).
 Strict rules:
 1. Use ONLY the exact computed numbers above whenever mentioning kWh, kWh/100km, distance, SoC percentages, or charge minutes. NEVER recalculate, estimate different numbers, or invent stall counts.
 2. ${usingCarEstimate ? "Explicitly mention in one brief phrase that this plan uses your car's range estimate." : "Follow the consumption basis above accurately."}
-3. Maximum 3 short sentences, plain text only (no bullets, no markdown, no headings).
+3. ${chargerGaps.length > 0 ? "There IS a charger gap: your FIRST sentence must warn about it using the exact place names above, and suggest charging higher before it or using a CCS/Level 2 charger. Never suggest a Supercharger that is not listed above." : "Only mention charger names that appear in the stops above."}
+4. Maximum 3 short sentences, plain text only (no bullets, no markdown, no headings).
 `;
 
       const responseSchema = {
@@ -546,9 +595,17 @@ Strict rules:
 
   return res.status(200).json({
     explanation,
-    originCoords: originCoords || null,
-    destCoords: destCoords || null,
+    originCoords,
+    destCoords,
+    route: {
+      coordinates: drivingRoute.coordinates,
+      distanceMiles: drivingRoute.distanceMiles,
+      durationMinutes: drivingRoute.durationMinutes,
+      provider: drivingRoute.provider
+    },
     stations: verifiedStations,
+    chargerGaps,
+    stationSource: "nrel",
     source: aiSource
   });
 }

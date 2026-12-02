@@ -7,6 +7,14 @@ import {
   RecentDrivingMode
 } from '../types';
 import { getEffectiveConsumptionAndRange, getWeatherAdjustmentDetails } from '../data/toyotaModels';
+import {
+  buildRouteIndex,
+  findChargingGaps,
+  projectOntoRoute,
+  RouteGap,
+  RouteGeometryIndex,
+  RouteProjection
+} from './routeGeometry';
 
 export type TripType = 'one-way' | 'two-way';
 export type StopsPreference = 'auto' | number;
@@ -68,11 +76,63 @@ export interface RouteChargeSummary {
   usingCarRangeEstimate?: boolean;
   carRangeConsumptionKwhPer100Km?: number | null;
   carRangeDrivingMode?: RecentDrivingMode;
+  /** True when distances were measured along a real driving route. */
+  usesRoadRoute?: boolean;
+  /** Driving time from the routing provider (one way), when a road route was used. */
+  routeDurationMinutes?: number;
+  /** Stretches with no compatible charger that are longer than the car can drive. */
+  chargerGaps?: RouteGap[];
 }
 
-// Haversine formula for distance in miles between coordinates
+/** A real driving route from the routing provider. */
+export interface RouteGeometryInput {
+  coordinates: LatLng[];
+  distanceMiles: number;
+  durationMinutes?: number;
+}
+
+// -----------------------------------------------------------------------------
+// Road-route context
+// While a plan is being computed for a real driving route, every distance the
+// engine asks for is measured along that route (plus the detour off it)
+// instead of a straight line. The engine is synchronous, so a module-level
+// context set and restored around each call is safe.
+// -----------------------------------------------------------------------------
+const MAX_OFF_ROUTE_MILES = 8;
+
+interface ActiveRouteContext {
+  index: RouteGeometryIndex;
+  cache: Map<string, RouteProjection>;
+}
+
+let activeRoute: ActiveRouteContext | null = null;
+
+function projectOnActiveRoute(p: LatLng): RouteProjection | null {
+  if (!activeRoute) return null;
+  const key = `${p.lat.toFixed(5)},${p.lng.toFixed(5)}`;
+  let hit = activeRoute.cache.get(key);
+  if (!hit) {
+    hit = projectOntoRoute(activeRoute.index, p);
+    activeRoute.cache.set(key, hit);
+  }
+  return hit;
+}
+
+/**
+ * Distance in miles between two points.
+ * - During a road-route plan: miles along the route between the two points,
+ *   plus each point's detour off the route.
+ * - Otherwise: straight-line distance x 1.25 (rough estimate, legacy).
+ */
 export function getDistanceMiles(p1: LatLng, p2: LatLng): number {
   if (p1.lat === p2.lat && p1.lng === p2.lng) return 0;
+  if (activeRoute) {
+    const a = projectOnActiveRoute(p1);
+    const b = projectOnActiveRoute(p2);
+    if (a && b && a.offRouteMiles <= MAX_OFF_ROUTE_MILES && b.offRouteMiles <= MAX_OFF_ROUTE_MILES) {
+      return Math.max(1, Math.round(Math.abs(a.alongMiles - b.alongMiles) + a.offRouteMiles + b.offRouteMiles));
+    }
+  }
   const R = 3958.8;
   const dLat = (p2.lat - p1.lat) * Math.PI / 180;
   const dLng = (p2.lng - p1.lng) * Math.PI / 180;
@@ -139,6 +199,10 @@ export function filterStationsAlongCorridor(
 ): ChargingStation[] {
   if (!Array.isArray(stationList) || stationList.length === 0 || !from || !to) return [];
 
+  if (activeRoute) {
+    return filterStationsAlongActiveRoute(from, to, stationList);
+  }
+
   const dx = to.lng - from.lng;
   const dy = to.lat - from.lat;
   const lenSq = dx * dx + dy * dy;
@@ -197,6 +261,45 @@ export function filterStationsAlongCorridor(
     if (!seen.has(c.station.id)) {
       seen.add(c.station.id);
       deduped.push(c.station);
+    }
+  }
+  return deduped;
+}
+
+/**
+ * Road-route version of the corridor filter: keeps stations close to the
+ * route that lie between `from` and `to`, ordered in the direction of travel.
+ */
+function filterStationsAlongActiveRoute(
+  from: LatLng,
+  to: LatLng,
+  stationList: ChargingStation[]
+): ChargingStation[] {
+  const pf = projectOnActiveRoute(from);
+  const pt = projectOnActiveRoute(to);
+  if (!pf || !pt) return [];
+  const direction = pt.alongMiles >= pf.alongMiles ? 1 : -1;
+  const low = Math.min(pf.alongMiles, pt.alongMiles);
+  const high = Math.max(pf.alongMiles, pt.alongMiles);
+
+  const matches = stationList
+    .map(station => ({ station, proj: projectOnActiveRoute(station.position)! }))
+    .filter(({ station, proj }) => {
+      if (!proj || proj.offRouteMiles > MAX_OFF_ROUTE_MILES) return false;
+      const between = proj.alongMiles > low + 0.5 && proj.alongMiles < high - 0.5;
+      const nearEnd =
+        getDistanceMiles(station.position, to) <= NEAR_DEST_MILES &&
+        getDistanceMiles(station.position, from) >= 6;
+      return between || nearEnd;
+    })
+    .sort((a, b) => (a.proj.alongMiles - b.proj.alongMiles) * direction);
+
+  const seen = new Set<string>();
+  const deduped: ChargingStation[] = [];
+  for (const m of matches) {
+    if (!seen.has(m.station.id)) {
+      seen.add(m.station.id);
+      deduped.push(m.station);
     }
   }
   return deduped;
@@ -725,7 +828,7 @@ function isWithin20KmOfPoint(a: LatLng, b: LatLng): boolean {
   return getDistanceMiles(a, b) * 1.609344 <= 20;
 }
 
-export function calculateRouteChargeTelemetry(
+function calculateRouteChargeTelemetryCore(
   startingSoc: number,
   originCoords: LatLng | null,
   destCoords: LatLng | null,
@@ -1376,4 +1479,87 @@ export function calculateRouteChargeTelemetry(
     carRangeConsumptionKwhPer100Km,
     carRangeDrivingMode
   };
+}
+
+/**
+ * Builds the charging plan.
+ *
+ * Pass `route` (a real driving route) whenever you have one: distances, stop
+ * order and gap detection are then measured along the road. Without it the
+ * engine falls back to straight-line estimates, which should only be used
+ * for previews, never shown as a plan.
+ */
+export function calculateRouteChargeTelemetry(
+  startingSoc: number,
+  originCoords: LatLng | null,
+  destCoords: LatLng | null,
+  stations: ChargingStation[],
+  specs: VehicleSpecs,
+  targetDestinationSoc: number = 20,
+  tripType: TripType = 'one-way',
+  hasDestinationCharging: boolean = false,
+  stopsPreference: StopsPreference = 'auto',
+  weatherAdjustment?: WeatherAdjustmentConfig,
+  homeChargingActive: boolean = false,
+  carRangeEstimate?: CarRangeEstimateInput | null,
+  route?: RouteGeometryInput | null
+): RouteChargeSummary {
+  const runCore = () =>
+    calculateRouteChargeTelemetryCore(
+      startingSoc,
+      originCoords,
+      destCoords,
+      stations,
+      specs,
+      targetDestinationSoc,
+      tripType,
+      hasDestinationCharging,
+      stopsPreference,
+      weatherAdjustment,
+      homeChargingActive,
+      carRangeEstimate
+    );
+
+  if (!route || !Array.isArray(route.coordinates) || route.coordinates.length < 2 || !originCoords || !destCoords) {
+    return runCore();
+  }
+
+  const previous = activeRoute;
+  activeRoute = {
+    index: buildRouteIndex(route.coordinates, route.distanceMiles),
+    cache: new Map()
+  };
+  try {
+    const summary = runCore();
+
+    // Gap detection: is any stretch between compatible chargers longer than the car can drive?
+    const range = Math.max(50, summary.effectiveRangeMiles);
+    const outbound = filterStationsAlongActiveRoute(originCoords, destCoords, stations);
+    const checkpoints = outbound.map(s => ({
+      alongMiles: projectOnActiveRoute(s.position)!.alongMiles,
+      label: s.city || s.name.replace(/^Tesla Supercharger\s*-\s*/i, '')
+    }));
+    const destProjection = projectOnActiveRoute(destCoords)!;
+    const chargerGaps = findChargingGaps(
+      destProjection.alongMiles,
+      checkpoints,
+      {
+        firstLegMiles: ((summary.startingSoc - MIN_POINT_SOC) / 100) * range,
+        middleLegMiles: ((MAX_CHARGE_CAP_SOC - MIN_POINT_SOC) / 100) * range,
+        lastLegMiles: ((MAX_CHARGE_CAP_SOC - MIN_POINT_SOC) / 100) * range
+      },
+      'Start',
+      'Destination'
+    );
+
+    return {
+      ...summary,
+      usesRoadRoute: true,
+      routeDurationMinutes:
+        typeof route.durationMinutes === 'number' ? Math.round(route.durationMinutes) : undefined,
+      chargerGaps
+    };
+  } finally {
+    activeRoute = previous;
+  }
 }

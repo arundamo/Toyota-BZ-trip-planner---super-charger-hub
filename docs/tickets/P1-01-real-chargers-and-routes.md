@@ -39,7 +39,7 @@ UI redesign of results, open-in-Maps, amenities, weather/elevation energy model,
     provider: 'openrouteservice';
   }
   ```
-- Provider: **OpenRouteService** `POST https://api.openrouteservice.org/v2/directions/driving-car/geojson`, API key from `ORS_API_KEY` (Authorization header). Hide the provider behind this interface so it can be swapped for Google Routes later.
+- Provider: **OpenRouteService** `POST https://api.heigit.org/openrouteservice/v2/directions/driving-car/geojson` (the old `api.openrouteservice.org` host was retired 2026-11-24), API key from `ORS_API_KEY` (Authorization header). Hide the provider behind this interface so it can be swapped for Google Routes later.
 - Timeout 8 s, one retry on 5xx/429. If routing fails, return an error to the client ("Couldn't get a driving route right now. Try again."). **Do not fall back to straight lines.**
 - Add `ORS_API_KEY="MY_ORS_API_KEY"` to `.env.example`, and add a check to `/api/health` (`routingConfigured`).
 

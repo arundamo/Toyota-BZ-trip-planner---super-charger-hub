@@ -12,11 +12,21 @@ export interface ChargingStation {
   chargerType: 'V3 Supercharger' | 'V4 Supercharger';
   plugAndCharge: boolean;
   connectorType: 'NACS' | 'CCS (Magic Dock)';
+  /** Number of DC fast ports at the site (from NREL). Not live availability. */
   totalStalls: number;
-  availableStalls: number;
   detourTimeMinutes: number;
-  costPerKwh: number;
-  status: 'operational' | 'busy' | 'maintenance';
+  /** Road miles from the start of the route (set when a real route was used). */
+  distanceAlongRouteMiles?: number;
+  /** Straight-line miles from the route to the station. */
+  offRouteMiles?: number;
+  /** Pricing text as published by the network via NREL, if any. */
+  pricingText?: string | null;
+  /** City of the site, from NREL. */
+  city?: string | null;
+  /** Opening hours as published via NREL, if any. */
+  hours?: string | null;
+  /** Where this station record came from. */
+  source: 'nrel';
 }
 
 export interface RouteInfo {

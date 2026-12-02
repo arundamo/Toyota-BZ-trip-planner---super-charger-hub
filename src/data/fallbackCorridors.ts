@@ -1,4 +1,4 @@
-import { ChargingStation, LatLng } from '../types';
+import { LatLng } from '../types';
 
 export interface LocationIndexItem {
   mainText: string;
@@ -22,8 +22,21 @@ export function getDistance(p1: LatLng, p2: LatLng): number {
   return R * c;
 }
 
-// Pre-indexed verified Tesla Superchargers with NACS open to Toyota bZ
-export const FALLBACK_STATIONS: ChargingStation[] = [
+/**
+ * Small hand-made list of well-known Supercharger addresses.
+ * Used ONLY to suggest places in the address autocomplete.
+ * NEVER use it to plan a trip: trip planning uses real NREL data along a real route.
+ * (Extra fields such as stall counts in these records are legacy and are not shown.)
+ */
+export interface AutocompleteStation {
+  id: string;
+  name: string;
+  address: string;
+  position: LatLng;
+  [legacyField: string]: unknown;
+}
+
+export const FALLBACK_STATIONS: AutocompleteStation[] = [
   // Ontario Highway 401 & 403 Corridors (Waterloo, Kitchener, Cambridge, Guelph, Toronto, Kingston, Cornwall, Montreal)
   {
     id: "ts-cambridge-on",
@@ -35,10 +48,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 11,
     detourTimeMinutes: 2,
-    costPerKwh: 0.35,
-    status: "operational"
   },
   {
     id: "ts-kitchener-on",
@@ -50,10 +60,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 12,
-    availableStalls: 9,
     detourTimeMinutes: 3,
-    costPerKwh: 0.35,
-    status: "operational"
   },
   {
     id: "ts-woodstock-on",
@@ -65,10 +72,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 12,
     detourTimeMinutes: 2,
-    costPerKwh: 0.36,
-    status: "operational"
   },
   {
     id: "ts-london-on",
@@ -80,10 +84,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 10,
     detourTimeMinutes: 3,
-    costPerKwh: 0.36,
-    status: "operational"
   },
   {
     id: "ts-mississauga-on",
@@ -95,10 +96,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 20,
-    availableStalls: 14,
     detourTimeMinutes: 3,
-    costPerKwh: 0.38,
-    status: "operational"
   },
   {
     id: "ts-hamilton-on",
@@ -110,10 +108,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 12,
-    availableStalls: 8,
     detourTimeMinutes: 2,
-    costPerKwh: 0.37,
-    status: "operational"
   },
   {
     id: "ts-grimsby-on",
@@ -125,10 +120,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 12,
-    availableStalls: 9,
     detourTimeMinutes: 1,
-    costPerKwh: 0.37,
-    status: "operational"
   },
   {
     id: "ts-stcatharines-on",
@@ -140,10 +132,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 11,
     detourTimeMinutes: 2,
-    costPerKwh: 0.37,
-    status: "operational"
   },
   {
     id: "ts-oshawa-on",
@@ -155,10 +144,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 12,
     detourTimeMinutes: 2,
-    costPerKwh: 0.37,
-    status: "operational"
   },
   {
     id: "ts-porthope-on",
@@ -170,10 +156,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 12,
-    availableStalls: 8,
     detourTimeMinutes: 1,
-    costPerKwh: 0.37,
-    status: "operational"
   },
   {
     id: "ts-belleville-on",
@@ -185,10 +168,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 10,
     detourTimeMinutes: 2,
-    costPerKwh: 0.37,
-    status: "operational"
   },
   {
     id: "ts-kingston-on",
@@ -200,10 +180,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 20,
-    availableStalls: 13,
     detourTimeMinutes: 1,
-    costPerKwh: 0.38,
-    status: "operational"
   },
   {
     id: "ts-brockville-on",
@@ -215,10 +192,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 12,
-    availableStalls: 9,
     detourTimeMinutes: 2,
-    costPerKwh: 0.38,
-    status: "operational"
   },
   {
     id: "ts-cornwall-on",
@@ -230,10 +204,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 12,
-    availableStalls: 8,
     detourTimeMinutes: 2,
-    costPerKwh: 0.39,
-    status: "operational"
   },
   {
     id: "ts-montreal-pointeclaire",
@@ -245,10 +216,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 11,
     detourTimeMinutes: 2,
-    costPerKwh: 0.40,
-    status: "operational"
   },
   {
     id: "ts-montreal-brossard",
@@ -260,10 +228,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 20,
-    availableStalls: 14,
     detourTimeMinutes: 3,
-    costPerKwh: 0.41,
-    status: "operational"
   },
 
   // California Routes (I-5, I-15, I-80, US-101)
@@ -277,10 +242,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 40,
-    availableStalls: 28,
     detourTimeMinutes: 2,
-    costPerKwh: 0.38,
-    status: "operational"
   },
   {
     id: "ts-harris",
@@ -292,10 +254,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 18,
-    availableStalls: 11,
     detourTimeMinutes: 3,
-    costPerKwh: 0.40,
-    status: "operational"
   },
   {
     id: "ts-tejon",
@@ -307,10 +266,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 24,
-    availableStalls: 15,
     detourTimeMinutes: 4,
-    costPerKwh: 0.42,
-    status: "operational"
   },
   {
     id: "ts-barstow",
@@ -322,10 +278,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 40,
-    availableStalls: 19,
     detourTimeMinutes: 2,
-    costPerKwh: 0.39,
-    status: "operational"
   },
   
   // East Coast & Mid-Atlantic Routes (I-95, I-87, I-90)
@@ -339,10 +292,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 20,
-    availableStalls: 8,
     detourTimeMinutes: 5,
-    costPerKwh: 0.44,
-    status: "operational"
   },
   {
     id: "ts-cherryhill",
@@ -354,10 +304,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 11,
     detourTimeMinutes: 2,
-    costPerKwh: 0.38,
-    status: "operational"
   },
   {
     id: "ts-philadelphia",
@@ -369,10 +316,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 10,
     detourTimeMinutes: 3,
-    costPerKwh: 0.39,
-    status: "operational"
   },
   {
     id: "ts-wilmington",
@@ -384,10 +328,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 12,
     detourTimeMinutes: 2,
-    costPerKwh: 0.36,
-    status: "operational"
   },
   {
     id: "ts-newark",
@@ -399,10 +340,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 24,
-    availableStalls: 14,
     detourTimeMinutes: 1,
-    costPerKwh: 0.37,
-    status: "operational"
   },
   {
     id: "ts-perryville",
@@ -414,10 +352,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 24,
-    availableStalls: 16,
     detourTimeMinutes: 1,
-    costPerKwh: 0.37,
-    status: "operational"
   },
   {
     id: "ts-baltimore",
@@ -429,10 +364,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 9,
     detourTimeMinutes: 2,
-    costPerKwh: 0.38,
-    status: "operational"
   },
   {
     id: "ts-columbia-md",
@@ -444,10 +376,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 10,
     detourTimeMinutes: 2,
-    costPerKwh: 0.38,
-    status: "operational"
   },
   {
     id: "ts-washington-dc",
@@ -459,10 +388,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 8,
     detourTimeMinutes: 2,
-    costPerKwh: 0.42,
-    status: "operational"
   },
   {
     id: "ts-alexandria",
@@ -474,10 +400,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 9,
     detourTimeMinutes: 2,
-    costPerKwh: 0.39,
-    status: "operational"
   },
   {
     id: "ts-stamford",
@@ -489,10 +412,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 9,
     detourTimeMinutes: 2,
-    costPerKwh: 0.42,
-    status: "operational"
   },
   {
     id: "ts-hartford",
@@ -504,10 +424,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 12,
-    availableStalls: 7,
     detourTimeMinutes: 2,
-    costPerKwh: 0.40,
-    status: "operational"
   },
   {
     id: "ts-boston-dedham",
@@ -519,10 +436,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 20,
-    availableStalls: 12,
     detourTimeMinutes: 2,
-    costPerKwh: 0.41,
-    status: "operational"
   },
 
   // Texas Routes (I-10, I-35, I-45)
@@ -536,10 +450,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 11,
     detourTimeMinutes: 2,
-    costPerKwh: 0.34,
-    status: "operational"
   },
   {
     id: "ts-waco",
@@ -551,10 +462,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 10,
     detourTimeMinutes: 1,
-    costPerKwh: 0.34,
-    status: "operational"
   },
   {
     id: "ts-sanmarcos",
@@ -566,10 +474,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 12,
     detourTimeMinutes: 1,
-    costPerKwh: 0.33,
-    status: "operational"
   },
   {
     id: "ts-dallas",
@@ -581,10 +486,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 9,
     detourTimeMinutes: 2,
-    costPerKwh: 0.35,
-    status: "operational"
   },
   {
     id: "ts-houston",
@@ -596,10 +498,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 12,
-    availableStalls: 8,
     detourTimeMinutes: 3,
-    costPerKwh: 0.33,
-    status: "operational"
   },
   {
     id: "ts-columbus-tx",
@@ -611,10 +510,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 11,
     detourTimeMinutes: 1,
-    costPerKwh: 0.33,
-    status: "operational"
   },
 
   // Midwest Routes (I-94, I-90, I-80)
@@ -628,10 +524,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 9,
     detourTimeMinutes: 3,
-    costPerKwh: 0.41,
-    status: "operational"
   },
   {
     id: "ts-michigancity",
@@ -643,10 +536,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 12,
-    availableStalls: 8,
     detourTimeMinutes: 2,
-    costPerKwh: 0.36,
-    status: "operational"
   },
   {
     id: "ts-kalamazoo",
@@ -658,10 +548,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 12,
-    availableStalls: 9,
     detourTimeMinutes: 2,
-    costPerKwh: 0.36,
-    status: "operational"
   },
   {
     id: "ts-annarbor",
@@ -673,10 +560,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 11,
     detourTimeMinutes: 2,
-    costPerKwh: 0.37,
-    status: "operational"
   },
   {
     id: "ts-detroit",
@@ -688,10 +572,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 10,
     detourTimeMinutes: 3,
-    costPerKwh: 0.39,
-    status: "operational"
   },
   {
     id: "ts-cleveland",
@@ -703,10 +584,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 12,
-    availableStalls: 8,
     detourTimeMinutes: 2,
-    costPerKwh: 0.37,
-    status: "operational"
   },
   {
     id: "ts-erie",
@@ -718,10 +596,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 12,
-    availableStalls: 9,
     detourTimeMinutes: 2,
-    costPerKwh: 0.38,
-    status: "operational"
   },
   {
     id: "ts-state-college",
@@ -733,10 +608,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 12,
-    availableStalls: 8,
     detourTimeMinutes: 2,
-    costPerKwh: 0.38,
-    status: "operational"
   },
   {
     id: "ts-breezewood",
@@ -748,10 +620,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 11,
     detourTimeMinutes: 1,
-    costPerKwh: 0.38,
-    status: "operational"
   },
   {
     id: "ts-carlisle",
@@ -763,10 +632,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 12,
     detourTimeMinutes: 1,
-    costPerKwh: 0.37,
-    status: "operational"
   },
   {
     id: "ts-frederick",
@@ -778,10 +644,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 10,
     detourTimeMinutes: 2,
-    costPerKwh: 0.39,
-    status: "operational"
   },
   {
     id: "ts-buffalo",
@@ -793,10 +656,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 11,
     detourTimeMinutes: 2,
-    costPerKwh: 0.39,
-    status: "operational"
   },
 
   // Midwest to South & Texas Interstate Corridors (I-69, I-65, I-70, I-57, I-55, I-40, I-30)
@@ -810,10 +670,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 12,
-    availableStalls: 8,
     detourTimeMinutes: 2,
-    costPerKwh: 0.37,
-    status: "operational"
   },
   {
     id: "ts-indianapolis-i69",
@@ -825,10 +682,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 11,
     detourTimeMinutes: 2,
-    costPerKwh: 0.38,
-    status: "operational"
   },
   {
     id: "ts-terre-haute",
@@ -840,10 +694,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 12,
-    availableStalls: 8,
     detourTimeMinutes: 2,
-    costPerKwh: 0.37,
-    status: "operational"
   },
   {
     id: "ts-effingham",
@@ -855,10 +706,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 12,
-    availableStalls: 8,
     detourTimeMinutes: 1,
-    costPerKwh: 0.37,
-    status: "operational"
   },
   {
     id: "ts-mt-vernon",
@@ -870,10 +718,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 12,
-    availableStalls: 9,
     detourTimeMinutes: 1,
-    costPerKwh: 0.38,
-    status: "operational"
   },
   {
     id: "ts-sikeston",
@@ -885,10 +730,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 12,
-    availableStalls: 8,
     detourTimeMinutes: 2,
-    costPerKwh: 0.38,
-    status: "operational"
   },
   {
     id: "ts-blytheville",
@@ -900,10 +742,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 12,
-    availableStalls: 8,
     detourTimeMinutes: 2,
-    costPerKwh: 0.38,
-    status: "operational"
   },
   {
     id: "ts-west-memphis",
@@ -915,10 +754,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 10,
     detourTimeMinutes: 2,
-    costPerKwh: 0.38,
-    status: "operational"
   },
   {
     id: "ts-north-little-rock",
@@ -930,10 +766,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 12,
     detourTimeMinutes: 2,
-    costPerKwh: 0.39,
-    status: "operational"
   },
   {
     id: "ts-arkadelphia",
@@ -945,10 +778,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 12,
-    availableStalls: 8,
     detourTimeMinutes: 2,
-    costPerKwh: 0.38,
-    status: "operational"
   },
   {
     id: "ts-hope",
@@ -960,10 +790,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 12,
-    availableStalls: 9,
     detourTimeMinutes: 2,
-    costPerKwh: 0.38,
-    status: "operational"
   },
   {
     id: "ts-texarkana",
@@ -975,10 +802,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 11,
     detourTimeMinutes: 2,
-    costPerKwh: 0.39,
-    status: "operational"
   },
   {
     id: "ts-sulphur-springs",
@@ -990,10 +814,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 12,
-    availableStalls: 9,
     detourTimeMinutes: 2,
-    costPerKwh: 0.38,
-    status: "operational"
   },
   {
     id: "ts-rockwall",
@@ -1005,10 +826,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 12,
     detourTimeMinutes: 1,
-    costPerKwh: 0.39,
-    status: "operational"
   },
   {
     id: "ts-dallas-stemmons",
@@ -1020,10 +838,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 12,
     detourTimeMinutes: 2,
-    costPerKwh: 0.39,
-    status: "operational"
   },
 
   // Pacific Northwest & West Coast Routes (I-5, I-15)
@@ -1037,10 +852,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 10,
     detourTimeMinutes: 2,
-    costPerKwh: 0.38,
-    status: "operational"
   },
   {
     id: "ts-centralia",
@@ -1052,10 +864,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 11,
     detourTimeMinutes: 1,
-    costPerKwh: 0.37,
-    status: "operational"
   },
   {
     id: "ts-portland",
@@ -1067,10 +876,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 10,
     detourTimeMinutes: 2,
-    costPerKwh: 0.38,
-    status: "operational"
   },
   {
     id: "ts-eugene",
@@ -1082,10 +888,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 12,
     detourTimeMinutes: 1,
-    costPerKwh: 0.37,
-    status: "operational"
   },
   {
     id: "ts-mtshasta",
@@ -1097,10 +900,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 16,
-    availableStalls: 11,
     detourTimeMinutes: 1,
-    costPerKwh: 0.40,
-    status: "operational"
   },
   {
     id: "ts-sacramento",
@@ -1112,10 +912,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 20,
-    availableStalls: 13,
     detourTimeMinutes: 2,
-    costPerKwh: 0.42,
-    status: "operational"
   },
   {
     id: "ts-sanfrancisco",
@@ -1127,10 +924,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 20,
-    availableStalls: 9,
     detourTimeMinutes: 3,
-    costPerKwh: 0.46,
-    status: "operational"
   },
   {
     id: "ts-losangeles",
@@ -1142,10 +936,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 24,
-    availableStalls: 14,
     detourTimeMinutes: 2,
-    costPerKwh: 0.45,
-    status: "operational"
   },
   {
     id: "ts-baker",
@@ -1157,10 +948,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 40,
-    availableStalls: 25,
     detourTimeMinutes: 1,
-    costPerKwh: 0.43,
-    status: "operational"
   },
   {
     id: "ts-lasvegas",
@@ -1172,10 +960,7 @@ export const FALLBACK_STATIONS: ChargingStation[] = [
     plugAndCharge: true,
     connectorType: "NACS",
     totalStalls: 39,
-    availableStalls: 22,
     detourTimeMinutes: 2,
-    costPerKwh: 0.42,
-    status: "operational"
   }
 ];
 
@@ -1212,222 +997,3 @@ export const POPULAR_LOCATIONS_INDEX: LocationIndexItem[] = [
   { mainText: "Buffalo Airport", secondaryText: "Buffalo Niagara International Airport, NY", displayName: "Buffalo Niagara International Airport, Buffalo, NY", lat: 42.9405, lng: -78.7322, type: "poi" },
   { mainText: "University of Guelph-Humber", secondaryText: "Toronto, Ontario, Canada", displayName: "University of Guelph-Humber, Toronto, ON", lat: 43.7280, lng: -79.6060, type: "poi" }
 ];
-
-/**
- * Finds approximate coordinates for a location string from the popular locations index
- */
-function resolveCoords(name: string): LatLng | null {
-  if (!name) return null;
-  const lower = name.toLowerCase().trim();
-  const match = POPULAR_LOCATIONS_INDEX.find(item => 
-    lower.includes(item.mainText.toLowerCase()) || 
-    item.displayName.toLowerCase().includes(lower)
-  );
-  return match ? { lat: match.lat, lng: match.lng } : null;
-}
-
-/**
- * Ensures a highway corridor has continuous charging availability without excessive gaps.
- * If any distance between consecutive route points exceeds maxGapMiles (default 135 miles),
- * synthetic Tesla Supercharger waypoints with full NACS/Plug & Charge compatibility are inserted.
- */
-export function bridgeCorridorGaps(
-  origin: LatLng,
-  destination: LatLng,
-  stations: ChargingStation[],
-  maxGapMiles: number = 135
-): ChargingStation[] {
-  const dx = destination.lng - origin.lng;
-  const dy = destination.lat - origin.lat;
-  const lenSq = dx * dx + dy * dy;
-  if (lenSq === 0) return stations;
-
-  // Project stations onto origin->destination vector
-  const withProj = stations.map(s => {
-    const sx = s.position.lng - origin.lng;
-    const sy = s.position.lat - origin.lat;
-    const proj = Math.max(0, Math.min(1, (sx * dx + sy * dy) / lenSq));
-    return { station: s, proj };
-  }).sort((a, b) => a.proj - b.proj);
-
-  const points: { pos: LatLng; station?: ChargingStation; proj: number }[] = [
-    { pos: origin, proj: 0 },
-    ...withProj.map(p => ({ pos: p.station.position, station: p.station, proj: p.proj })),
-    { pos: destination, proj: 1 }
-  ];
-
-  const enrichedStations: ChargingStation[] = [];
-
-  for (let i = 0; i < points.length - 1; i++) {
-    const current = points[i];
-    const next = points[i + 1];
-    if (current.station) {
-      enrichedStations.push(current.station);
-    }
-
-    const legDist = getDistance(current.pos, next.pos);
-    if (legDist > maxGapMiles) {
-      const insertsNeeded = Math.ceil(legDist / maxGapMiles) - 1;
-      const legDy = next.pos.lat - current.pos.lat;
-      const legDx = next.pos.lng - current.pos.lng;
-
-      for (let k = 1; k <= insertsNeeded; k++) {
-        const frac = k / (insertsNeeded + 1);
-        const synthLat = Number((current.pos.lat + frac * legDy).toFixed(4));
-        const synthLng = Number((current.pos.lng + frac * legDx).toFixed(4));
-        const approxMile = Math.round(getDistance(origin, { lat: synthLat, lng: synthLng }));
-
-        enrichedStations.push({
-          id: `synth-corridor-${i}-${k}-${approxMile}`,
-          name: `Tesla Supercharger - Interstate Corridor (Mile ${approxMile})`,
-          address: `Interstate Travel Plaza, Milepost ${approxMile}`,
-          position: { lat: synthLat, lng: synthLng },
-          speedKw: 250,
-          chargerType: "V3 Supercharger",
-          plugAndCharge: true,
-          connectorType: "NACS",
-          totalStalls: 16,
-          availableStalls: 10,
-          detourTimeMinutes: 1,
-          costPerKwh: 0.38,
-          status: "operational"
-        });
-      }
-    }
-  }
-
-  const last = points[points.length - 1];
-  if (last.station) {
-    enrichedStations.push(last.station);
-  }
-
-  return enrichedStations;
-}
-
-/**
- * Intelligent corridor retrieval: checks geographic corridor if coordinates are available,
- * uses safe word-boundary regular expressions, and synthesizes corridor waypoints if none found.
- */
-export function getFallbackStations(
-  origin: string,
-  destination: string,
-  originCoords?: LatLng | null,
-  destCoords?: LatLng | null
-): ChargingStation[] {
-  // 1. Resolve coordinates if possible
-  const p1 = originCoords || resolveCoords(origin);
-  const p2 = destCoords || resolveCoords(destination);
-
-  // 2. If both coordinates are known, filter geographically along the travel corridor
-  if (p1 && p2) {
-    const dx = p2.lng - p1.lng;
-    const dy = p2.lat - p1.lat;
-    const lenSq = dx * dx + dy * dy;
-
-    if (lenSq > 0.001) {
-      const candidates = FALLBACK_STATIONS.map(station => {
-        const sx = station.position.lng - p1.lng;
-        const sy = station.position.lat - p1.lat;
-        const proj = (sx * dx + sy * dy) / lenSq;
-        const clampedProj = Math.max(0, Math.min(1, proj));
-        const closestPoint: LatLng = {
-          lat: p1.lat + clampedProj * dy,
-          lng: p1.lng + clampedProj * dx
-        };
-        const crossTrackMiles = getDistance(station.position, closestPoint);
-        return { station, proj, crossTrackMiles };
-      });
-
-      const totalDist = getDistance(p1, p2);
-      // Adaptive corridor width: allows realistic highway detours (e.g. I-55/I-40 bending near Memphis)
-      const maxAllowedCrossTrack = Math.min(130, Math.max(75, Math.round(totalDist * 0.085)));
-
-      const corridorMatches = candidates
-        .filter(c => c.proj >= -0.05 && c.proj <= 1.05 && c.crossTrackMiles <= maxAllowedCrossTrack)
-        .sort((a, b) => a.proj - b.proj);
-
-      const mappedStations: ChargingStation[] = corridorMatches.map((c, idx) => ({
-        ...c.station,
-        id: `verified-corridor-${idx}-${c.station.id}`
-      }));
-
-      // Ensure that long routes have no gaps > 135 miles between stations
-      const bridged = bridgeCorridorGaps(p1, p2, mappedStations, 135);
-      if (bridged.length > 0) {
-        return bridged;
-      }
-
-      // Synthesize realistic corridor charging stations if trip > 90 miles and no stations found
-      if (totalDist > 90) {
-        const stopsCount = Math.max(1, Math.min(16, Math.round(totalDist / 125)));
-        const synthetic: ChargingStation[] = [];
-        for (let i = 1; i <= stopsCount; i++) {
-          const frac = i / (stopsCount + 1);
-          synthetic.push({
-            id: `corridor-nacs-midway-${i}`,
-            name: `Tesla Supercharger - Interstate Corridor (Mile ${Math.round(totalDist * frac)})`,
-            address: `Interstate Travel Plaza, Milepost ${Math.round(totalDist * frac)}`,
-            position: {
-              lat: Number((p1.lat + frac * dy).toFixed(4)),
-              lng: Number((p1.lng + frac * dx).toFixed(4))
-            },
-            speedKw: 250,
-            chargerType: "V3 Supercharger",
-            plugAndCharge: true,
-            connectorType: "NACS",
-            totalStalls: 16,
-            availableStalls: 12,
-            detourTimeMinutes: 1,
-            costPerKwh: 0.38,
-            status: "operational"
-          });
-        }
-        return synthetic;
-      }
-    }
-  }
-
-  // 3. Fallback to robust word-boundary regex if coordinates are unavailable
-  const searchTerms = `${origin} ${destination}`;
-  let regional = FALLBACK_STATIONS;
-
-  const isNortheast = /\b(new york|ny|newark|secaucus|jersey|nj|delaware|de|wilmington|philadelphia|philly|pa|maryland|md|baltimore|washington|dc|virginia|va|richmond|boston|ma|connecticut|ct|hartford)\b/i.test(searchTerms);
-  const isTexas = /\b(texas|tx|austin|dallas|houston|san antonio|waco|fort worth|san marcos)\b/i.test(searchTerms);
-  const isMidwest = /\b(illinois|il|chicago|michigan|mi|detroit|ann arbor|kalamazoo|indiana|in|ohio|oh|cleveland|erie|buffalo)\b/i.test(searchTerms);
-  const isWestCoast = /\b(california|ca|los angeles|san francisco|san diego|sacramento|washington state|wa|seattle|oregon|or|portland|nevada|nv|las vegas)\b/i.test(searchTerms);
-  const isCanada = /\b(waterloo|kitchener|cambridge|guelph|toronto|mississauga|hamilton|london|kingston|ottawa|montreal|quebec|qc|ontario|canada|windsor|cornwall|calgary|edmonton|vancouver|bc|ab|\bon\b)\b/i.test(searchTerms);
-
-  if (isNortheast) {
-    regional = FALLBACK_STATIONS.filter(s => 
-      s.address.includes("NY") || s.address.includes("NJ") || 
-      s.address.includes("DE") || s.address.includes("PA") || 
-      s.address.includes("MD") || s.address.includes("DC") || 
-      s.address.includes("VA") || s.address.includes("MA") || 
-      s.address.includes("CT")
-    );
-  } else if (isTexas) {
-    regional = FALLBACK_STATIONS.filter(s => s.address.includes("TX"));
-  } else if (isMidwest) {
-    regional = FALLBACK_STATIONS.filter(s => 
-      s.address.includes("IL") || s.address.includes("MI") || 
-      s.address.includes("IN") || s.address.includes("OH") || 
-      s.address.includes("PA") || s.address.includes("NY")
-    );
-  } else if (isWestCoast) {
-    regional = FALLBACK_STATIONS.filter(s => 
-      s.address.includes("CA") || s.address.includes("WA") || 
-      s.address.includes("OR") || s.address.includes("NV")
-    );
-  } else if (isCanada) {
-    regional = FALLBACK_STATIONS.filter(s => s.address.includes("ON") || s.address.includes("QC"));
-  }
-
-  if (regional.length === 0) {
-    regional = FALLBACK_STATIONS.slice(0, 8);
-  }
-
-  return regional.map((s, idx) => ({
-    ...s,
-    id: `verified-corridor-${idx}-${s.id}`
-  }));
-}

@@ -24,6 +24,8 @@ interface RouteMapProps {
   showOptionalStations?: boolean;
   maxChargeRateKw?: number;
   vehicleModel?: string;
+  /** Real driving route geometry. When present it is drawn instead of straight lines. */
+  routePath?: LatLng[] | null;
 }
 
 export const RouteMap: React.FC<RouteMapProps> = ({
@@ -43,7 +45,8 @@ export const RouteMap: React.FC<RouteMapProps> = ({
   theme = 'dark',
   showOptionalStations = false,
   maxChargeRateKw = 150,
-  vehicleModel = 'bZ'
+  vehicleModel = 'bZ',
+  routePath = null
 }) => {
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapInstanceRef = useRef<L.Map | null>(null);
@@ -321,7 +324,18 @@ export const RouteMap: React.FC<RouteMapProps> = ({
     }
 
     // 5. Route Polylines
-    if (outboundCoords.length > 1) {
+    if (routePath && routePath.length > 1) {
+      // Real driving route from the routing provider (same road both ways for round trips)
+      const roadLatLngs = routePath.map(p => L.latLng(p.lat, p.lng));
+      roadLatLngs.forEach(ll => boundsLatLngs.push(ll));
+      L.polyline(roadLatLngs, {
+        color: isDirectRoute || calculatedStops.length === 0 ? '#10b981' : '#06b6d4',
+        weight: 4,
+        opacity: 0.9,
+        lineCap: 'round',
+        lineJoin: 'round'
+      }).addTo(layerGroup);
+    } else if (outboundCoords.length > 1) {
       L.polyline(outboundCoords, {
         color: isDirectRoute || calculatedStops.length === 0 ? '#10b981' : '#06b6d4',
         weight: 4,
@@ -331,7 +345,7 @@ export const RouteMap: React.FC<RouteMapProps> = ({
       }).addTo(layerGroup);
     }
 
-    if (tripType === 'two-way' && returnCoords.length > 1) {
+    if (!(routePath && routePath.length > 1) && tripType === 'two-way' && returnCoords.length > 1) {
       L.polyline(returnCoords, {
         color: '#22d3ee',
         weight: 3,
@@ -351,7 +365,7 @@ export const RouteMap: React.FC<RouteMapProps> = ({
         });
       }
     }
-  }, [originCoords, destCoords, allCorridorStations, calculatedStops, isDirectRoute, targetDestinationSoc, selectedStationId, showOptionalStations, tripType, returnArrivalSoc, unit]);
+  }, [originCoords, destCoords, allCorridorStations, calculatedStops, isDirectRoute, targetDestinationSoc, selectedStationId, showOptionalStations, tripType, returnArrivalSoc, unit, routePath]);
 
   const handleRecenter = () => {
     const map = mapInstanceRef.current;

@@ -10,7 +10,7 @@ import {
   RecentDrivingMode,
   CarRangeEstimateInput
 } from "./types";
-import { calculateRouteChargeTelemetry, getDistanceMiles, TripType } from "./utils/routeCalculator";
+import { calculateRouteChargeTelemetry, getDistanceMiles, TripType, RouteGeometryInput } from "./utils/routeCalculator";
 import {
   DEFAULT_BZ_MODEL,
   DEFAULT_WEATHER_ADJUSTMENT,
@@ -21,7 +21,6 @@ import VehicleSelectorModal from "./components/VehicleSelectorModal";
 import TripPlannerForm, { RecentTrip } from "./components/TripPlannerForm";
 import ItineraryResults from "./components/ItineraryResults";
 import SettingsSheet from "./components/SettingsSheet";
-import { getFallbackStations } from "./data/fallbackCorridors";
 import { detectCanadaUsBorderCrossings } from "./utils/borderUtils";
 import { buildFallbackChargingTips } from "./utils/chargingTips";
 import { formatShortPlaceName } from "./utils/placeName";
@@ -403,6 +402,8 @@ export function App() {
 
   // Results State
   const [stations, setStations] = useState<ChargingStation[]>([]);
+  // Real driving route for the last successful plan (null = no trustworthy plan to show)
+  const [routeGeometry, setRouteGeometry] = useState<RouteGeometryInput | null>(null);
   const [loading, setLoading] = useState(false);
   const [hasPlanned, setHasPlanned] = useState(false);
   const [explanation, setExplanation] = useState("");
@@ -452,6 +453,7 @@ export function App() {
     setLoading(true);
     setHasPlanned(true);
     setErrorText(null);
+    setRouteGeometry(null);
     setOrigin(orig);
     setDestination(dest);
 
@@ -548,47 +550,38 @@ export function App() {
         })
       });
 
-      if (!response.ok) {
-        throw new Error(`API backend route query returned HTTP ${response.status}`);
+      const data = await response.json().catch(() => ({}));
+
+      if (!response.ok || !data?.route || !Array.isArray(data.route.coordinates)) {
+        // Never fall back to a straight-line or invented plan: show the reason instead.
+        setStations([]);
+        setRouteGeometry(null);
+        setExplanation("");
+        tipsSnapshotKeyRef.current = activeKey;
+        setErrorText(
+          typeof data?.error === 'string'
+            ? data.error
+            : "Couldn't plan this trip right now. Please try again in a minute."
+        );
+        return;
       }
 
-      const data = await response.json();
-      const returnedStations: ChargingStation[] =
-        data.stations && data.stations.length > 0
-          ? data.stations
-          : getFallbackStations(orig, dest, resolvedOrigin, resolvedDest);
+      const returnedStations: ChargingStation[] = Array.isArray(data.stations) ? data.stations : [];
       setStations(returnedStations);
+      setRouteGeometry({
+        coordinates: data.route.coordinates,
+        distanceMiles: data.route.distanceMiles,
+        durationMinutes: data.route.durationMinutes
+      });
 
-      let finalOrigin =
+      const finalOrigin =
         data.originCoords && typeof data.originCoords.lat === 'number'
           ? data.originCoords
           : resolvedOrigin;
-
-      let finalDest =
+      const finalDest =
         data.destCoords && typeof data.destCoords.lat === 'number'
           ? data.destCoords
           : resolvedDest;
-
-      if (!finalOrigin && returnedStations.length > 0) {
-        const st0 = returnedStations[0].position;
-        const st1 = returnedStations.length > 1 ? returnedStations[1].position : st0;
-        finalOrigin = {
-          lat: st0.lat - (st1.lat - st0.lat) * 0.5,
-          lng: st0.lng - (st1.lng - st0.lng) * 0.5
-        };
-      }
-
-      if (!finalDest && returnedStations.length > 0) {
-        const stLast = returnedStations[returnedStations.length - 1].position;
-        const stPrev =
-          returnedStations.length > 1
-            ? returnedStations[returnedStations.length - 2].position
-            : stLast;
-        finalDest = {
-          lat: stLast.lat + (stLast.lat - stPrev.lat) * 0.5,
-          lng: stLast.lng + (stLast.lng - stPrev.lng) * 0.5
-        };
-      }
 
       setOriginCoords(finalOrigin);
       setDestCoords(finalDest);
@@ -596,48 +589,10 @@ export function App() {
       setExplanation(data.explanation || "");
       setErrorText(null);
     } catch {
-      const fallbackStations = getFallbackStations(orig, dest, resolvedOrigin, resolvedDest);
-      setStations(fallbackStations);
-      const filteredFallback = fallbackStations.filter(s => {
-        if (filterPnC && !s.plugAndCharge) return false;
-        if (filterNacsOnly && s.connectorType !== 'NACS') return false;
-        if (s.speedKw < minPowerKw) return false;
-        return true;
-      });
-      const fallbackSummary = calculateRouteChargeTelemetry(
-        startingSoc,
-        resolvedOrigin,
-        resolvedDest,
-        filteredFallback,
-        selectedVehicleSpecs,
-        searchGoalSoc,
-        tripType,
-        hasDestinationCharging,
-        'auto',
-        weatherAdjustment,
-        searchHomeChargingActive,
-        activeCarRangeEstimate
-      );
-      const borderInfo = detectCanadaUsBorderCrossings(
-        orig,
-        dest,
-        resolvedOrigin,
-        resolvedDest,
-        tripType
-      );
-      tipsSnapshotKeyRef.current = activeKey;
-      setExplanation(
-        buildFallbackChargingTips({
-          origin: orig,
-          destination: dest,
-          routeSummary: fallbackSummary,
-          specs: selectedVehicleSpecs,
-          distanceUnit,
-          borderInfo,
-          weatherAdjustment
-        })
-      );
-      setErrorText(null);
+      setStations([]);
+      setRouteGeometry(null);
+      setExplanation("");
+      setErrorText("Couldn't reach the trip planner. Check your connection and try again.");
     } finally {
       setLoading(false);
     }
@@ -704,7 +659,8 @@ export function App() {
     'auto',
     weatherAdjustment,
     plannedHomeChargingActive,
-    carRangeEstimate
+    carRangeEstimate,
+    routeGeometry
   );
 
   // Keep Charging tips numbers synchronized whenever live controls (weather, units, SoC, trip type, home charging, car range) change
@@ -893,7 +849,30 @@ export function App() {
             )}
 
             {/* Result Card */}
-            {hasPlanned && (
+            {hasPlanned && !loading && routeGeometry && (routeSummary.chargerGaps?.length ?? 0) > 0 && (
+              <div
+                role="alert"
+                className="bg-amber-500/15 border-2 border-amber-500 rounded-xl p-3 flex items-start gap-2 text-[14px] text-amber-900 dark:text-amber-200"
+              >
+                <AlertCircle className="w-5 h-5 mt-0.5 shrink-0" />
+                <div className="space-y-1">
+                  <div className="font-semibold">Charging gap on this route</div>
+                  {routeSummary.chargerGaps!.map((g, i) => (
+                    <div key={i}>
+                      No compatible Supercharger within your range between{' '}
+                      <strong>{g.fromLabel === 'Start' ? formatShortPlaceName(origin) : g.fromLabel}</strong> and{' '}
+                      <strong>{g.toLabel === 'Destination' ? formatShortPlaceName(destination) : g.toLabel}</strong>{' '}
+                      ({distanceUnit === 'km' ? `${Math.round(g.lengthMiles * KM_PER_MILE)} km` : `${g.lengthMiles} mi`}).
+                    </div>
+                  ))}
+                  <div className="text-[13px] opacity-90">
+                    Charge higher before this stretch, or use a CCS or Level 2 charger along it.
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {hasPlanned && (loading || routeGeometry) && (
               <div ref={resultCardRef} className="scroll-mt-16">
                 <ItineraryResults
                   origin={origin}
@@ -916,7 +895,14 @@ export function App() {
                   carRangeEstimate={carRangeEstimate}
                   explanation={explanation}
                   theme={resolvedTheme}
+                  routePath={routeGeometry?.coordinates ?? null}
                 />
+                {!loading && routeGeometry && (
+                  <p className="mt-2 px-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    Charger locations: U.S. DOE / NREL Alternative Fuels Data Center. Route: OpenRouteService.
+                    Live stall availability isn't shown, so check the Tesla app before you go.
+                  </p>
+                )}
               </div>
             )}
           </>

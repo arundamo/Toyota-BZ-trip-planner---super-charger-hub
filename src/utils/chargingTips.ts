@@ -37,7 +37,19 @@ export function buildFallbackChargingTips(params: {
     : 'Mixed (+5%)';
   const sentences: string[] = [];
 
-  if (routeSummary.stops.length === 0) {
+  const gaps = routeSummary.chargerGaps || [];
+  if (gaps.length > 0) {
+    const g = gaps[0];
+    const from = g.fromLabel === 'Start' ? params.origin : g.fromLabel;
+    const to = g.toLabel === 'Destination' ? params.destination : g.toLabel;
+    sentences.push(
+      `Warning: there's no compatible Supercharger within your range between ${from} and ${to} (${formatDistance(g.lengthMiles, distanceUnit)}), so plan a higher charge before it or use a CCS or Level 2 charger on that stretch.`
+    );
+  }
+
+  if (gaps.length > 0) {
+    // The gap warning above already explains the problem; don't claim the trip works.
+  } else if (routeSummary.stops.length === 0) {
     sentences.push(
       `Your Toyota ${specs.model} (${specs.batteryCapacityKwh} kWh / ${usableKwh} kWh usable) can cover this ${distStr} trip with 0 charging stops and finish at ${finalSoc}%.`
     );
