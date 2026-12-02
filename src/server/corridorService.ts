@@ -1,14 +1,51 @@
 import { GoogleGenAI, Type } from "@google/genai";
-import { 
-  FALLBACK_STATIONS, 
-  POPULAR_LOCATIONS_INDEX, 
-  getDistance
-} from "../data/fallbackCorridors";
+import { POPULAR_LOCATIONS_INDEX, getDistance } from "../data/popularLocations";
 import { getDrivingRoute, RoutingError, DrivingRoute } from "./routingService";
 import type { ChargingStation } from "../types";
 import { getStationsAlongRoute, StationDataError } from "./stationService";
 
 let geminiClient: GoogleGenAI | null = null;
+
+/** Gemini models to try, in order. Only real, published model names belong here. */
+export const GEMINI_MODELS = ["gemini-3.1-flash-lite", "gemini-flash-latest"];
+/** Stop trying Gemini after this long and use the built-in tips instead. */
+const GEMINI_TIME_BUDGET_MS = 6000;
+
+// Tips cache. The key is the full prompt, which holds every computed fact, so the same
+// trip with the same settings gets the same tips without another Gemini call.
+const TIPS_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+/** If Gemini failed, remember that briefly so repeat requests don't wait on it again. */
+const TIPS_FALLBACK_TTL_MS = 10 * 60 * 1000;
+const TIPS_CACHE_MAX = 500;
+const tipsCache = new Map<string, { at: number; ttl: number; text: string; source: 'gemini' | 'corridor-fallback' }>();
+
+function readTipsCache(key: string) {
+  const hit = tipsCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > hit.ttl) {
+    tipsCache.delete(key);
+    return null;
+  }
+  return hit;
+}
+
+function writeTipsCache(key: string, text: string, source: 'gemini' | 'corridor-fallback') {
+  if (tipsCache.size >= TIPS_CACHE_MAX) {
+    const oldest = tipsCache.keys().next().value;
+    if (oldest !== undefined) tipsCache.delete(oldest);
+  }
+  tipsCache.set(key, {
+    at: Date.now(),
+    ttl: source === 'gemini' ? TIPS_CACHE_TTL_MS : TIPS_FALLBACK_TTL_MS,
+    text,
+    source
+  });
+}
+
+/** For tests only. */
+export function clearTipsCache() {
+  tipsCache.clear();
+}
 
 export function getGeminiClient(): GoogleGenAI | null {
   // Read and clean the API key (trimming quotes and whitespace)
@@ -84,24 +121,6 @@ export async function addressLookupHandler(req: any, res: any) {
       lng: loc.lng,
       type: loc.type
     });
-  });
-
-  // Check fallback superchargers
-  FALLBACK_STATIONS.forEach((station, idx) => {
-    if (
-      station.name.toLowerCase().includes(queryLower) ||
-      station.address.toLowerCase().includes(queryLower)
-    ) {
-      suggestions.push({
-        id: `sc-${idx}-${station.id}`,
-        displayName: `${station.name} (${station.address})`,
-        mainText: station.name,
-        secondaryText: station.address,
-        lat: station.position.lat,
-        lng: station.position.lng,
-        type: "supercharger"
-      });
-    }
   });
 
   // 2. Query Photon geocoder (OpenStreetMap based)
@@ -471,9 +490,7 @@ export async function analyzeRouteHandler(req: any, res: any) {
     ? getDrivingModeLabel(routeSummary.carRangeDrivingMode)
     : 'Mixed (+5%)';
 
-  if (client) {
-    try {
-      const prompt = `
+  const prompt = `
 Computed trip facts (AUTHORITATIVE — DO NOT RECALCULATE OR CHANGE ANY NUMBER):
 - Vehicle: Toyota ${activeSpecs.model} (${activeSpecs.trim}), battery ${activeSpecs.batteryCapacityKwh} kWh total / ${usableKwh} kWh usable, peak ${activeSpecs.maxChargeRateKw} kW DC
 - Trip: ${normalizedTripType === 'two-way' ? `Round trip (${origin} -> ${destination} -> ${origin})` : `One-way (${origin} -> ${destination})`}
@@ -501,6 +518,15 @@ Strict rules:
 3. ${chargerGaps.length > 0 ? "There IS a charger gap: your FIRST sentence must warn about it using the exact place names above, and suggest charging higher before it or using a CCS/Level 2 charger. Never suggest a Supercharger that is not listed above." : "Only mention charger names that appear in the stops above."}
 4. Maximum 3 short sentences, plain text only (no bullets, no markdown, no headings).
 `;
+
+  const cachedTips = readTipsCache(prompt);
+  if (cachedTips) {
+    explanation = cachedTips.text;
+    aiSource = cachedTips.source;
+  }
+
+  if (client && !cachedTips) {
+    try {
 
       const responseSchema = {
         type: Type.OBJECT,
@@ -532,14 +558,16 @@ Strict rules:
         );
       };
 
-      const modelsToTry = ["gemini-4-hydrogen", "gemini-3.1-flash-lite", "gemini-flash-latest"];
+      const geminiStartedAt = Date.now();
+      const overBudget = () => Date.now() - geminiStartedAt > GEMINI_TIME_BUDGET_MS;
 
-      for (const modelName of modelsToTry) {
+      for (const modelName of GEMINI_MODELS) {
+        if (overBudget()) break;
         let attempts = 0;
         const maxAttempts = 2;
         let succeeded = false;
 
-        while (attempts < maxAttempts) {
+        while (attempts < maxAttempts && !overBudget()) {
           attempts++;
           try {
             const result = await client.models.generateContent({
@@ -591,6 +619,11 @@ Strict rules:
       borderInfo,
       weatherAdjustment: activeWeather
     });
+    aiSource = 'corridor-fallback';
+  }
+
+  if (!cachedTips) {
+    writeTipsCache(prompt, explanation, aiSource);
   }
 
   return res.status(200).json({

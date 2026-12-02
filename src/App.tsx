@@ -24,6 +24,7 @@ import SettingsSheet from "./components/SettingsSheet";
 import { detectCanadaUsBorderCrossings } from "./utils/borderUtils";
 import { buildFallbackChargingTips } from "./utils/chargingTips";
 import { formatShortPlaceName } from "./utils/placeName";
+import { isPlanStale, PlannedTrip } from "./utils/planState";
 import { KM_PER_MILE } from "./utils/unitConverter";
 
 const MAJOR_CITIES_COORDS: Record<string, LatLng> = {
@@ -404,6 +405,9 @@ export function App() {
   const [stations, setStations] = useState<ChargingStation[]>([]);
   // Real driving route for the last successful plan (null = no trustworthy plan to show)
   const [routeGeometry, setRouteGeometry] = useState<RouteGeometryInput | null>(null);
+  // The places the current route and stations belong to. Results are only shown
+  // while the From/To fields still match these, never mixed with new places.
+  const [plannedTrip, setPlannedTrip] = useState<PlannedTrip | null>(null);
   const [loading, setLoading] = useState(false);
   const [hasPlanned, setHasPlanned] = useState(false);
   const [explanation, setExplanation] = useState("");
@@ -454,6 +458,7 @@ export function App() {
     setHasPlanned(true);
     setErrorText(null);
     setRouteGeometry(null);
+    setPlannedTrip(null);
     setOrigin(orig);
     setDestination(dest);
 
@@ -585,6 +590,12 @@ export function App() {
 
       setOriginCoords(finalOrigin);
       setDestCoords(finalDest);
+      setPlannedTrip({
+        originInput: orig,
+        destInput: dest,
+        originCoords: finalOrigin,
+        destCoords: finalDest
+      });
       tipsSnapshotKeyRef.current = activeKey;
       setExplanation(data.explanation || "");
       setErrorText(null);
@@ -646,11 +657,17 @@ export function App() {
       }
     : null;
 
+  // Results must only ever combine a route with the places it was planned for.
+  const planIsStale = isPlanStale(plannedTrip, originInput, destInput, originCoords, destCoords);
+  const plannedOriginCoords = plannedTrip?.originCoords ?? null;
+  const plannedDestCoords = plannedTrip?.destCoords ?? null;
+  const showResults = hasPlanned && (loading || (Boolean(routeGeometry) && Boolean(plannedTrip) && !planIsStale));
+
   // Calculate telemetry (always automatic stop planning)
   const routeSummary = calculateRouteChargeTelemetry(
     startingSoc,
-    originCoords,
-    destCoords,
+    plannedOriginCoords,
+    plannedDestCoords,
     filteredStations,
     selectedVehicleSpecs,
     activePlannedGoalSoc,
@@ -682,14 +699,14 @@ export function App() {
   );
 
   useEffect(() => {
-    if (!hasPlanned || loading || !originCoords || !destCoords) return;
+    if (!hasPlanned || loading || !plannedOriginCoords || !plannedDestCoords || planIsStale) return;
     if (tipsSnapshotKeyRef.current && tipsSnapshotKeyRef.current !== currentTipsKey) {
       tipsSnapshotKeyRef.current = currentTipsKey;
       const borderInfo = detectCanadaUsBorderCrossings(
         origin,
         destination,
-        originCoords,
-        destCoords,
+        plannedOriginCoords,
+        plannedDestCoords,
         tripType
       );
       setExplanation(
@@ -710,8 +727,9 @@ export function App() {
     currentTipsKey,
     origin,
     destination,
-    originCoords,
-    destCoords,
+    plannedOriginCoords,
+    plannedDestCoords,
+    planIsStale,
     tripType,
     routeSummary,
     selectedVehicleSpecs,
@@ -849,7 +867,17 @@ export function App() {
             )}
 
             {/* Result Card */}
-            {hasPlanned && !loading && routeGeometry && (routeSummary.chargerGaps?.length ?? 0) > 0 && (
+            {hasPlanned && !loading && planIsStale && routeGeometry && (
+              <div
+                role="status"
+                className="bg-slate-100 dark:bg-[#111a2e] border border-slate-300 dark:border-slate-700 rounded-xl p-3 flex items-start gap-2 text-[14px] text-slate-700 dark:text-slate-200"
+              >
+                <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
+                <span>You changed the trip. Press <strong>Plan trip</strong> to see charging stops for the new places.</span>
+              </div>
+            )}
+
+            {showResults && !loading && (routeSummary.chargerGaps?.length ?? 0) > 0 && (
               <div
                 role="alert"
                 className="bg-amber-500/15 border-2 border-amber-500 rounded-xl p-3 flex items-start gap-2 text-[14px] text-amber-900 dark:text-amber-200"
@@ -872,13 +900,13 @@ export function App() {
               </div>
             )}
 
-            {hasPlanned && (loading || routeGeometry) && (
+            {showResults && (
               <div ref={resultCardRef} className="scroll-mt-16">
                 <ItineraryResults
                   origin={origin}
                   destination={destination}
-                  originCoords={originCoords}
-                  destCoords={destCoords}
+                  originCoords={plannedOriginCoords}
+                  destCoords={plannedDestCoords}
                   tripType={tripType}
                   routeSummary={routeSummary}
                   loading={loading}

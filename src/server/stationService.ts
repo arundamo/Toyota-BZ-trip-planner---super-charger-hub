@@ -59,7 +59,35 @@ function maxConnectorPowerKw(raw: any): number | null {
   return max > 0 ? max : null;
 }
 
-function toChargingStation(raw: any): ChargingStation | null {
+export type NonTeslaAccess = "open" | "unknown" | "tesla-only";
+
+/**
+ * Reads NREL's note on whether non-Tesla cars can use a Tesla site.
+ * NREL puts it in `access_days_time`, e.g. "24 hours daily. NACS partner enabled.",
+ * "24 hours daily. Open to all vehicles." or "24 hours daily. Open to Teslas only."
+ * A CCS (J1772COMBO) connector means a Magic Dock site, which is open to everyone.
+ */
+export function classifyNonTeslaAccess(raw: any): NonTeslaAccess {
+  const note = typeof raw?.access_days_time === "string" ? raw.access_days_time.toLowerCase() : "";
+  const connectors: unknown[] = Array.isArray(raw?.ev_connector_types) ? raw.ev_connector_types : [];
+  if (/teslas? only|tesla vehicles only/.test(note)) return "tesla-only";
+  if (/nacs partner|open to all|non-tesla/.test(note)) return "open";
+  if (connectors.some(c => typeof c === "string" && c.toUpperCase() === "J1772COMBO")) return "open";
+  return "unknown";
+}
+
+/** Hours text without the access note ("24 hours daily. NACS partner enabled." -> "24 hours daily"). */
+function cleanHours(raw: any): string | null {
+  if (typeof raw?.access_days_time !== "string") return null;
+  const cleaned = raw.access_days_time
+    .replace(/\s*(NACS partner enabled|Open to all vehicles|Open to Teslas? only)\.?/gi, "")
+    .trim()
+    .replace(/\.$/, "")
+    .trim();
+  return cleaned || null;
+}
+
+export function toChargingStation(raw: any): ChargingStation | null {
   const lat = Number(raw?.latitude);
   const lng = Number(raw?.longitude);
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
@@ -88,8 +116,9 @@ function toChargingStation(raw: any): ChargingStation | null {
     totalStalls: Number(raw?.ev_dc_fast_num) || 0,
     detourTimeMinutes: 0,
     pricingText: typeof raw?.ev_pricing === "string" && raw.ev_pricing.trim() ? raw.ev_pricing.trim() : null,
-    hours: typeof raw?.access_days_time === "string" && raw.access_days_time.trim() ? raw.access_days_time.trim() : null,
-    source: "nrel"
+    hours: cleanHours(raw),
+    source: "nrel",
+    nonTeslaAccess: classifyNonTeslaAccess(raw) === "open" ? "open" : "unknown"
   };
 }
 
@@ -137,7 +166,8 @@ async function queryNearbyRoute(apiKey: string, routePoints: LatLng[]): Promise<
 }
 
 /**
- * Returns real Superchargers within 5 miles of the route, sorted by distance along it.
+ * Returns real Superchargers within 5 miles of the route that non-Tesla cars may use,
+ * sorted by distance along it.
  */
 export async function getStationsAlongRoute(route: DrivingRoute): Promise<ChargingStation[]> {
   const apiKey = readNrelKey();
@@ -167,6 +197,8 @@ export async function getStationsAlongRoute(route: DrivingRoute): Promise<Chargi
   const seen = new Set<string>();
   const stations: ChargingStation[] = [];
   for (const raw of rawStations) {
+    // A Toyota can't charge at a Tesla-only site, so never plan one.
+    if (classifyNonTeslaAccess(raw) === "tesla-only") continue;
     const station = toChargingStation(raw);
     if (!station || seen.has(station.id)) continue;
     const proj = projectOntoRoute(index, station.position);

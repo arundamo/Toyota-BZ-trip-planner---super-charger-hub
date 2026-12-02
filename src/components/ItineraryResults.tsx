@@ -8,8 +8,9 @@ import {
   ShieldAlert
 } from 'lucide-react';
 import { ChargingStation, DistanceUnit, LatLng, VehicleSpecs, WeatherAdjustmentConfig, CarRangeEstimateInput } from '../types';
-import { RouteChargeSummary, TripType, getDistanceMiles } from '../utils/routeCalculator';
-import { formatDistance, KM_PER_MILE } from '../utils/unitConverter';
+import { RouteChargeSummary, TripType, SAFE_ARRIVAL_SOC } from '../utils/routeCalculator';
+import { getArrivalMarginLevel } from '../utils/arrivalMargin';
+import { formatDistance } from '../utils/unitConverter';
 import { formatShortPlaceName } from '../utils/placeName';
 import { detectCanadaUsBorderCrossings, detectNorthAmericaCountry } from '../utils/borderUtils';
 import { getWeatherAdjustmentDetails } from '../data/toyotaModels';
@@ -49,50 +50,6 @@ function formatDuration(totalMinutes: number): string {
   if (hours === 0) return `${mins} min`;
   if (mins === 0) return `${hours}h`;
   return `${hours}h ${mins}m`;
-}
-
-function rawHaversineKm(a: LatLng, b: LatLng): number {
-  if (a.lat === b.lat && a.lng === b.lng) return 0;
-  const R = 6371;
-  const dLat = ((b.lat - a.lat) * Math.PI) / 180;
-  const dLng = ((b.lng - a.lng) * Math.PI) / 180;
-  const sinDLat = Math.sin(dLat / 2);
-  const sinDLng = Math.sin(dLng / 2);
-  const h =
-    sinDLat * sinDLat +
-    Math.cos((a.lat * Math.PI) / 180) *
-      Math.cos((b.lat * Math.PI) / 180) *
-      sinDLng *
-      sinDLng;
-  return 2 * R * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
-}
-
-function pointToSegmentKm(p: LatLng, a: LatLng, b: LatLng): { perpKm: number; detourKm: number } {
-  const latMid = (((a.lat + b.lat) / 2) * Math.PI) / 180;
-  const kx = Math.cos(latMid);
-  const dx = (b.lng - a.lng) * kx;
-  const dy = b.lat - a.lat;
-  const lenSq = dx * dx + dy * dy;
-
-  if (lenSq === 0) {
-    const d = rawHaversineKm(p, a);
-    return { perpKm: d, detourKm: d * 1.25 };
-  }
-
-  const px = (p.lng - a.lng) * kx;
-  const py = p.lat - a.lat;
-  const t = Math.max(0, Math.min(1, (px * dx + py * dy) / lenSq));
-  const closest: LatLng = {
-    lat: a.lat + t * (b.lat - a.lat),
-    lng: a.lng + t * (b.lng - a.lng)
-  };
-
-  const perpKm = rawHaversineKm(p, closest);
-  const detourKm = Math.max(
-    0,
-    (rawHaversineKm(a, p) + rawHaversineKm(p, b) - rawHaversineKm(a, b)) * 1.25
-  );
-  return { perpKm, detourKm };
 }
 
 const NON_TERMINAL_ABBREVS = /(?:^|[\s(])(?:St|Mt|Dr|Mr|Mrs|Ms|Jr|Sr|Ave|Rd|Blvd|Hwy|Rte|approx|vs|e\.g|i\.e|U\.S)\.$/i;
@@ -163,91 +120,20 @@ export default function ItineraryResults({
     return new Set(routeSummary.stops.map(s => s.station.id));
   }, [routeSummary.stops]);
 
+  // Backup chargers: every real station along the route that isn't a planned stop.
+  // Distances come from the server's projection onto the real driving route
+  // (road miles from the start, plus how far the site is off the route).
   const backupEntries = useMemo(() => {
-    const candidates = filteredStations.filter(s => !plannedStopIds.has(s.id));
-    if (!originCoords || !destCoords) {
-      return candidates.map(station => ({
+    return filteredStations
+      .filter(s => !plannedStopIds.has(s.id))
+      .filter(s => typeof s.distanceAlongRouteMiles === 'number')
+      .map(station => ({
         station,
-        distFromStartMiles: 0,
-        detourMiles: 0,
-        proj: 0
-      }));
-    }
-
-    const segments: Array<[LatLng, LatLng]> = [];
-    const outboundPts: LatLng[] = [
-      originCoords,
-      ...routeSummary.outboundStops.map(s => s.station.position),
-      destCoords
-    ];
-    for (let i = 0; i < outboundPts.length - 1; i++) {
-      segments.push([outboundPts[i], outboundPts[i + 1]]);
-    }
-    if (tripType === 'two-way') {
-      const returnPts: LatLng[] = [
-        destCoords,
-        ...routeSummary.returnStops.map(s => s.station.position),
-        originCoords
-      ];
-      for (let i = 0; i < returnPts.length - 1; i++) {
-        segments.push([returnPts[i], returnPts[i + 1]]);
-      }
-    }
-
-    const latMid = (((originCoords.lat + destCoords.lat) / 2) * Math.PI) / 180;
-    const kx = Math.cos(latMid);
-    const dx = (destCoords.lng - originCoords.lng) * kx;
-    const dy = destCoords.lat - originCoords.lat;
-    const lenSq = dx * dx + dy * dy;
-
-    const results: Array<{
-      station: ChargingStation;
-      distFromStartMiles: number;
-      detourMiles: number;
-      proj: number;
-    }> = [];
-
-    for (const station of candidates) {
-      let bestPerpKm = Infinity;
-      let bestDetourKm = Infinity;
-      for (const [segA, segB] of segments) {
-        const { perpKm, detourKm } = pointToSegmentKm(station.position, segA, segB);
-        if (perpKm < bestPerpKm) {
-          bestPerpKm = perpKm;
-          bestDetourKm = detourKm;
-        }
-      }
-
-      if (bestPerpKm <= 10) {
-        const distFromStartMiles = getDistanceMiles(originCoords, station.position);
-        const detourMiles = bestDetourKm / KM_PER_MILE;
-        const proj =
-          lenSq > 0
-            ? ((station.position.lng - originCoords.lng) * kx * dx +
-                (station.position.lat - originCoords.lat) * dy) /
-              lenSq
-            : distFromStartMiles;
-
-        results.push({
-          station,
-          distFromStartMiles,
-          detourMiles,
-          proj
-        });
-      }
-    }
-
-    results.sort((a, b) => a.proj - b.proj);
-    return results;
-  }, [
-    filteredStations,
-    plannedStopIds,
-    originCoords,
-    destCoords,
-    routeSummary.outboundStops,
-    routeSummary.returnStops,
-    tripType
-  ]);
+        distFromStartMiles: station.distanceAlongRouteMiles as number,
+        offRouteMiles: station.offRouteMiles ?? 0
+      }))
+      .sort((a, b) => a.distFromStartMiles - b.distFromStartMiles);
+  }, [filteredStations, plannedStopIds]);
 
   const mapCorridorStations = useMemo(() => {
     return [
@@ -290,7 +176,12 @@ export default function ItineraryResults({
   );
   const belowGoal =
     effectiveArrivalSoc < targetDestinationSoc && !droppedNearEndStop;
-  const showWarning = !loading && (routeSummary.cannotCompleteSafely || belowGoal || routeSummary.hasLowSocWarning);
+  const lowestStopArrival = routeSummary.stops.length
+    ? Math.min(...routeSummary.stops.map(s => s.arrivalSoc))
+    : Infinity;
+  const hasLowStopArrival = lowestStopArrival < SAFE_ARRIVAL_SOC;
+  const showWarning =
+    !loading && (routeSummary.cannotCompleteSafely || belowGoal || routeSummary.hasLowSocWarning || hasLowStopArrival);
   const showChargeAtHomeNote =
     !loading &&
     Boolean(routeSummary.homeChargingActive) &&
@@ -310,6 +201,8 @@ export default function ItineraryResults({
     ? `Can't do this trip safely with the available chargers (lowest battery: ${lowestDisplay}%).`
     : belowGoal
       ? `Estimated arrival is ${effectiveArrivalSoc}%, below your ${targetDestinationSoc}% goal.`
+      : hasLowStopArrival
+        ? `You'll reach a charger with only ${Math.max(0, lowestStopArrival)}%. Start with more charge if you can, and drive gently on that stretch.`
       : routeSummary.recommendedMinStartingSoc > startingSoc && routeSummary.recommendedMinStartingSoc <= 100
         ? `Battery drops close to 10%. Try starting with at least ${routeSummary.recommendedMinStartingSoc}%.`
         : 'Battery drops low on this route.';
@@ -418,17 +311,36 @@ export default function ItineraryResults({
             Arrive {arrivalDisplay} → charge to {stop.targetDepartureSoc}% · {stop.estimatedChargeMinutes} min
           </div>
 
-          {stop.arrivalSoc >= 20 && stop.arrivalSoc <= 25 && (
-            <div className="text-[12px] text-amber-600 dark:text-amber-400">
-              Tight margin — precondition before arriving
-            </div>
-          )}
+          {(() => {
+            const level = getArrivalMarginLevel(stop.arrivalSoc);
+            if (level === 'low') {
+              return (
+                <div role="alert" className="text-[12px] font-semibold text-red-600 dark:text-red-400">
+                  Low arrival ({arrivalDisplay}). Drive gently, precondition the battery, and charge earlier if you can.
+                </div>
+              );
+            }
+            if (level === 'tight') {
+              return (
+                <div className="text-[12px] text-amber-600 dark:text-amber-400">
+                  Tight margin — precondition before arriving
+                </div>
+              );
+            }
+            return null;
+          })()}
 
           {stop.targetDepartureSoc > 80 && (
             <div className="text-[12px] text-amber-600 dark:text-amber-400">
               {tripType === 'two-way'
                 ? `Needed to get home at ${targetDestinationSoc}% · charging slows above 80%`
                 : `Needed to arrive at ${targetDestinationSoc}% · charging slows above 80%`}
+            </div>
+          )}
+
+          {stop.station.nonTeslaAccess !== 'open' && (
+            <div className="text-[12px] text-amber-600 dark:text-amber-400">
+              NREL doesn&apos;t say this site is open to non-Tesla cars. Check the Tesla app before you go.
             </div>
           )}
 
@@ -757,12 +669,12 @@ export default function ItineraryResults({
                   </p>
                   {backupEntries.length === 0 ? (
                     <p className="text-[13px] text-slate-500 dark:text-slate-400">
-                      No backup Superchargers within {formatDistance(10 / KM_PER_MILE, distanceUnit)} of this route.
+                      No backup Superchargers within {formatDistance(5, distanceUnit)} of this route.
                     </p>
                   ) : (
                     <div className="divide-y divide-slate-200 dark:divide-slate-800">
                       {backupEntries.map((entry) => {
-                        const { station, distFromStartMiles, detourMiles } = entry;
+                        const { station, distFromStartMiles, offRouteMiles } = entry;
                         return (
                           <button
                             key={station.id}
@@ -782,7 +694,8 @@ export default function ItineraryResults({
                                 {station.address}
                               </div>
                               <div className="text-[12px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-                                {formatDistance(distFromStartMiles, distanceUnit)} from start · {formatDistance(detourMiles, distanceUnit)} detour
+                                {formatDistance(distFromStartMiles, distanceUnit)} from start by road · {formatDistance(offRouteMiles, distanceUnit)} off route
+                                {station.nonTeslaAccess !== 'open' ? ' · check Tesla app for access' : ''}
                               </div>
                             </div>
                           </button>

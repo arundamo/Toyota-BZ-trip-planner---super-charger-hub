@@ -21,6 +21,11 @@ export type StopsPreference = 'auto' | number;
 
 const MIN_POINT_SOC = 10;
 const PREFERRED_ARRIVAL_SOC = 20;
+/**
+ * Don't plan to reach a charger below this if another real charger lets us avoid it.
+ * (MIN_POINT_SOC = 10% stays the hard floor.)
+ */
+export const SAFE_ARRIVAL_SOC = 15;
 const FAST_CHARGE_CAP_SOC = 80;
 const MAX_CHARGE_CAP_SOC = 95;
 const NEAR_DEST_MILES = 10; // ~16 km around turnaround/destination
@@ -122,7 +127,8 @@ function projectOnActiveRoute(p: LatLng): RouteProjection | null {
  * Distance in miles between two points.
  * - During a road-route plan: miles along the route between the two points,
  *   plus each point's detour off the route.
- * - Otherwise: straight-line distance x 1.25 (rough estimate, legacy).
+ * - Otherwise: straight-line distance. Only used for "is this place near that place"
+ *   checks (home, turnaround); trip distances always come from a road route.
  */
 export function getDistanceMiles(p1: LatLng, p2: LatLng): number {
   if (p1.lat === p2.lat && p1.lng === p2.lng) return 0;
@@ -142,7 +148,7 @@ export function getDistanceMiles(p1: LatLng, p2: LatLng): number {
     Math.sin(dLng / 2) * Math.sin(dLng / 2);
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 
-  return Math.max(1, Math.round(R * c * 1.25));
+  return Math.max(1, Math.round(R * c));
 }
 
 /**
@@ -188,82 +194,18 @@ export function calculateBzChargeMinutes(
 }
 
 /**
- * Filters and orders stations along a directed highway corridor,
- * including chargers within ~15 km (~10 miles) of the destination/turnaround.
+ * Stations between `from` and `to` along the real driving route, in the direction of travel.
+ * Without a real route there is no trustworthy corridor, so no stations are used
+ * (the planner never builds stops from straight-line guesses).
  */
-export function filterStationsAlongCorridor(
+function filterStationsAlongCorridor(
   from: LatLng,
   to: LatLng,
-  stationList: ChargingStation[],
-  maxCrossTrackMiles?: number
+  stationList: ChargingStation[]
 ): ChargingStation[] {
   if (!Array.isArray(stationList) || stationList.length === 0 || !from || !to) return [];
-
-  if (activeRoute) {
-    return filterStationsAlongActiveRoute(from, to, stationList);
-  }
-
-  const dx = to.lng - from.lng;
-  const dy = to.lat - from.lat;
-  const lenSq = dx * dx + dy * dy;
-  if (lenSq === 0) return [];
-
-  const totalDist = getDistanceMiles(from, to);
-  const effectiveMaxCrossTrack = maxCrossTrackMiles ?? Math.min(125, Math.max(50, Math.round(totalDist * 0.085)));
-
-  const candidates = stationList.map(station => {
-    const sx = station.position.lng - from.lng;
-    const sy = station.position.lat - from.lat;
-    const proj = (sx * dx + sy * dy) / lenSq;
-
-    const clampedProj = Math.max(0, Math.min(1, proj));
-    const closestPoint: LatLng = {
-      lat: from.lat + clampedProj * dy,
-      lng: from.lng + clampedProj * dx
-    };
-    const crossTrackMiles = getDistanceMiles(station.position, closestPoint);
-    const distFromOrigin = getDistanceMiles(from, station.position);
-    const distToDest = getDistanceMiles(station.position, to);
-
-    return {
-      station,
-      proj,
-      crossTrackMiles,
-      distFromOrigin,
-      distToDest
-    };
-  });
-
-  // Include stations along the travel vector (0.02..0.98) OR near the destination/turnaround (<= 10 mi / ~16 km)
-  const forwardOrNearDest = candidates.filter(c => {
-    const inCorridor = c.proj >= 0.02 && c.proj <= 0.98 && c.crossTrackMiles <= effectiveMaxCrossTrack;
-    const nearTurnaround =
-      c.distToDest <= NEAR_DEST_MILES &&
-      c.distToDest >= 1 &&
-      c.distFromOrigin >= Math.min(6, Math.floor(totalDist * 0.25)) &&
-      c.proj >= 0.02;
-    return inCorridor || nearTurnaround;
-  });
-
-  let corridorMatches = forwardOrNearDest;
-
-  if (corridorMatches.length === 0) {
-    corridorMatches = candidates.filter(
-      c => c.proj >= 0.02 && c.proj <= 0.98 && c.crossTrackMiles <= Math.min(130, effectiveMaxCrossTrack + 40)
-    );
-  }
-
-  corridorMatches.sort((a, b) => a.proj - b.proj);
-
-  const seen = new Set<string>();
-  const deduped: ChargingStation[] = [];
-  for (const c of corridorMatches) {
-    if (!seen.has(c.station.id)) {
-      seen.add(c.station.id);
-      deduped.push(c.station);
-    }
-  }
-  return deduped;
+  if (!activeRoute) return [];
+  return filterStationsAlongActiveRoute(from, to, stationList);
 }
 
 /**
@@ -303,25 +245,6 @@ function filterStationsAlongActiveRoute(
     }
   }
   return deduped;
-}
-
-export function sortStationsAlongVector(from: LatLng, to: LatLng, stationList: ChargingStation[]): ChargingStation[] {
-  const corridorFiltered = filterStationsAlongCorridor(from, to, stationList);
-  if (corridorFiltered.length > 0) {
-    return corridorFiltered;
-  }
-
-  const dx = to.lng - from.lng;
-  const dy = to.lat - from.lat;
-  const lenSq = dx * dx + dy * dy;
-  return [...stationList].sort((a, b) => {
-    if (lenSq === 0) {
-      return getDistanceMiles(from, a.position) - getDistanceMiles(from, b.position);
-    }
-    const projA = ((a.position.lng - from.lng) * dx + (a.position.lat - from.lat) * dy) / lenSq;
-    const projB = ((b.position.lng - from.lng) * dx + (b.position.lat - from.lat) * dy) / lenSq;
-    return projA - projB;
-  });
 }
 
 function pickEvenlySpacedStations(stations: ChargingStation[], count: number): ChargingStation[] {
@@ -392,14 +315,20 @@ function pickMinimalDetourTopUpStation(
       const canFinishAt80 = (FAST_CHARGE_CAP_SOC - distToDest * socPerMile) >= targetDestSoc;
       const canFinishAtMax = (MAX_CHARGE_CAP_SOC - distToDest * socPerMile) >= targetDestSoc;
       const arrivalAtLeast20 = arrivalSoc >= PREFERRED_ARRIVAL_SOC;
+      const arrivalAtLeastSafe = arrivalSoc >= SAFE_ARRIVAL_SOC;
+      // Arrival margin matters more than keeping the charge-to at or under 80%.
       const tier =
         arrivalAtLeast20 && canFinishAt80
           ? 0
           : arrivalAtLeast20
             ? 1
-            : canFinishAt80
+            : arrivalAtLeastSafe && canFinishAt80
               ? 2
-              : 3;
+              : arrivalAtLeastSafe
+                ? 3
+                : canFinishAt80
+                  ? 4
+                  : 5;
       return {
         station,
         distFromOrigin,
@@ -485,18 +414,64 @@ function selectOptimalCorridorStops(
     socPerMile,
     true
   );
-  if (oneStop) {
+  const oneStopArrival = oneStop
+    ? startingSoc - Math.max(1, getDistanceMiles(origin, oneStop.position)) * socPerMile
+    : -Infinity;
+  if (oneStop && oneStopArrival >= SAFE_ARRIVAL_SOC) {
     return {
       activeStations: [oneStop],
       preferenceNote: 'Auto: 1 optimal stop selected'
     };
   }
 
-  // 3. Multi-stop battery reachability simulation (capped at 80% unless > 80% is truly required)
+  // 3. Multi-stop plan. If the single stop would mean reaching it very low (< 15%),
+  //    use more stops when that keeps every arrival at or above 15%.
+  const multi = planMultiStopCorridor(
+    origin,
+    destination,
+    corridorStations,
+    startingSoc,
+    targetDestSoc,
+    socPerMile,
+    oneWayDistanceMiles
+  );
+  if (oneStop) {
+    const multiIsSafer =
+      multi.selected.length > 0 && multi.reachesDestination && multi.lowestArrival >= SAFE_ARRIVAL_SOC;
+    if (!multiIsSafer) {
+      return {
+        activeStations: [oneStop],
+        preferenceNote: 'Auto: 1 optimal stop selected'
+      };
+    }
+  }
+
+  return {
+    activeStations: multi.selected,
+    preferenceNote: `Auto: ${multi.selected.length} optimal stop${multi.selected.length !== 1 ? 's' : ''} planned`
+  };
+}
+
+/**
+ * Multi-stop battery reachability simulation (capped at 80% unless > 80% is truly required).
+ * Prefers arrivals >= 20%, then >= 15%, and only then anything above the 10% floor.
+ */
+function planMultiStopCorridor(
+  origin: LatLng,
+  destination: LatLng,
+  corridorStations: ChargingStation[],
+  startingSoc: number,
+  targetDestSoc: number,
+  socPerMile: number,
+  oneWayDistanceMiles: number
+): { selected: ChargingStation[]; lowestArrival: number; reachesDestination: boolean } {
+
   const selected: ChargingStation[] = [];
   let currentPos = origin;
   let currentSoc = startingSoc;
   let remainingStations = [...corridorStations];
+  let lowestArrival = Infinity;
+  let reachesDestination = false;
 
   const MAX_STOPS = Math.max(8, Math.min(24, Math.ceil(oneWayDistanceMiles / 80)));
   while (selected.length < MAX_STOPS) {
@@ -504,6 +479,7 @@ function selectOptimalCorridorStops(
     const socToDest = distToDest * socPerMile;
 
     if (currentSoc - socToDest >= targetDestSoc && currentSoc - socToDest >= MIN_POINT_SOC) {
+      reachesDestination = true;
       break;
     }
 
@@ -543,7 +519,13 @@ function selectOptimalCorridorStops(
 
     if (canCompleteAt80.length > 0) {
       const canCompleteAt80With20 = canCompleteAt80.filter(item => item.arrival >= PREFERRED_ARRIVAL_SOC);
-      const pool = canCompleteAt80With20.length > 0 ? canCompleteAt80With20 : canCompleteAt80;
+      const canCompleteAt80WithSafe = canCompleteAt80.filter(item => item.arrival >= SAFE_ARRIVAL_SOC);
+      const pool =
+        canCompleteAt80With20.length > 0
+          ? canCompleteAt80With20
+          : canCompleteAt80WithSafe.length > 0
+            ? canCompleteAt80WithSafe
+            : canCompleteAt80;
       pool.sort((a, b) => {
         const scoreA = a.dist + a.dToDest + Math.abs(a.arrival - 25) * 0.5;
         const scoreB = b.dist + b.dToDest + Math.abs(b.arrival - 25) * 0.5;
@@ -553,12 +535,11 @@ function selectOptimalCorridorStops(
       chosenStation = chosenItem.station;
     } else {
       // Pick the furthest progress reachable station keeping arrival >= 20% whenever possible
+      const marginRank = (arrival: number) =>
+        arrival >= PREFERRED_ARRIVAL_SOC ? 0 : arrival >= SAFE_ARRIVAL_SOC ? 1 : 2;
       reachable.sort((a, b) => {
-        if (a.arrival >= PREFERRED_ARRIVAL_SOC && b.arrival >= PREFERRED_ARRIVAL_SOC) {
-          return a.dToDest - b.dToDest;
-        }
-        if (a.arrival >= PREFERRED_ARRIVAL_SOC) return -1;
-        if (b.arrival >= PREFERRED_ARRIVAL_SOC) return 1;
+        const rankDiff = marginRank(a.arrival) - marginRank(b.arrival);
+        if (rankDiff !== 0) return rankDiff;
         return a.dToDest - b.dToDest;
       });
 
@@ -575,8 +556,8 @@ function selectOptimalCorridorStops(
 
       if (!furtherStationsReachableAt80 && canCompleteAt95.length > 0) {
         canCompleteAt95.sort((a, b) => {
-          const a20 = a.arrival >= PREFERRED_ARRIVAL_SOC ? 0 : 1;
-          const b20 = b.arrival >= PREFERRED_ARRIVAL_SOC ? 0 : 1;
+          const a20 = marginRank(a.arrival);
+          const b20 = marginRank(b.arrival);
           if (a20 !== b20) return a20 - b20;
           return (a.dist + a.dToDest) - (b.dist + b.dToDest);
         });
@@ -589,6 +570,7 @@ function selectOptimalCorridorStops(
     }
 
     selected.push(chosenStation);
+    lowestArrival = Math.min(lowestArrival, chosenItem.arrival);
 
     const arrivalSoc = Math.round(chosenItem.arrival);
     const remainingDist = chosenItem.dToDest;
@@ -625,10 +607,7 @@ function selectOptimalCorridorStops(
     });
   }
 
-  return {
-    activeStations: selected,
-    preferenceNote: `Auto: ${selected.length} optimal stop${selected.length !== 1 ? 's' : ''} planned`
-  };
+  return { selected, lowestArrival, reachesDestination };
 }
 
 /**
