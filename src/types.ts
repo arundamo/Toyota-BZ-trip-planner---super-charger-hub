@@ -27,6 +27,13 @@ export interface ChargingStation {
   hours?: string | null;
   /** Where this station record came from. */
   source: 'nrel';
+  /**
+   * Whether NREL says non-Tesla cars can charge here.
+   * 'open' = "NACS partner enabled" / "Open to all vehicles" / has a Magic Dock (CCS) connector.
+   * 'unknown' = NREL gives no note either way (driver should check the Tesla app).
+   * Sites marked "Open to Teslas only" are dropped before they reach the planner.
+   */
+  nonTeslaAccess?: 'open' | 'unknown';
 }
 
 export interface RouteInfo {
